@@ -30,6 +30,8 @@ Each historical season is held out in turn for evaluation. The modeling notebook
 
 From the project root, install any missing packages and launch the app. The included Parquet files are ready to use.
 
+Link to Predsentation: https://www.loom.com/share/43283c9dae1946be911fc9fa51c2fbfb
+
 ```r
 install.packages(c("shiny", "bslib", "dplyr", "arrow", "reactable", "plotly", "htmltools"))
 shiny::runApp("app")
