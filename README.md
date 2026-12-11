@@ -13,6 +13,9 @@ The project compares four approaches, each fit with stats only and with stats pl
 
 Each historical season is held out in turn for evaluation. The modeling notebook reports winner accuracy, top-four recall, cross-entropy, and vote-share error.
 
+Link to Presentation: https://www.loom.com/share/43283c9dae1946be911fc9fa51c2fbfb
+
+
 ## Project files
 
 | Path | Contents |
@@ -29,8 +32,6 @@ Each historical season is held out in turn for evaluation. The modeling notebook
 ## Run the dashboard
 
 From the project root, install any missing packages and launch the app. The included Parquet files are ready to use.
-
-Link to Presentation: https://www.loom.com/share/43283c9dae1946be911fc9fa51c2fbfb
 
 ```r
 install.packages(c("shiny", "bslib", "dplyr", "arrow", "reactable", "plotly", "htmltools"))
