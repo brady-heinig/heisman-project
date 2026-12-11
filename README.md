@@ -1,6 +1,4 @@
-# Heisman Watch
-
-Brady Heinig · STAT 6341 Final Project
+# Heisman Watch Project
 
 Heisman Watch forecasts weekly Heisman Trophy vote shares using college football box scores, team context, historical voting results, and betting odds. The Shiny dashboard lets users explore candidate rankings, compare forecasts with and without odds, and follow the race across weeks.
 
