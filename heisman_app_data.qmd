@@ -1,0 +1,200 @@
+---
+title: "Heisman Watch Dashboard Data"
+author: "Brady Heinig"
+format:
+  html:
+    toc: true
+    code-fold: true
+execute:
+  message: false
+  warning: true
+params:
+  out_dir: "data"
+  app_dir: "app/data"
+---
+
+## Load modeling outputs
+
+```{r setup}
+# Run heisman_watch.qmd first. This notebook formats its saved results for Shiny.
+library(dplyr)
+library(purrr)
+library(tibble)
+library(fs)
+library(arrow)
+
+options(dplyr.summarise.inform = FALSE)
+OUT_DIR <- path_expand(params$out_dir)
+APP_DIR <- path_expand(params$app_dir)
+input_file <- path(OUT_DIR, "heisman_dashboard_inputs.rds")
+if (!file_exists(input_file)) stop("Render heisman_watch.qmd first. Missing: ", input_file)
+inputs <- readRDS(input_file)
+model_df <- inputs$player_games
+team_info <- inputs$team_info
+completed_regular_games <- inputs$completed_regular_games
+final_odds <- inputs$final_odds
+box_cols <- inputs$box_cols
+pct_stats <- inputs$pct_stats
+app_share_columns <- inputs$share_columns
+
+if (inputs$has_forecasts) {
+  projections <- read_parquet(path(OUT_DIR, "heisman_vote_projections.parquet"))
+  missing <- setdiff(app_share_columns, names(projections))
+  if (length(missing)) stop("Forecast columns missing. Rerender heisman_watch.qmd: ",
+                            paste(missing, collapse = ", "))
+}
+dir_create(APP_DIR)
+```
+
+## Prepare and publish dashboard data
+
+```{r app-games}
+# Select dashboard candidates and add display fields such as team logos and colors.
+num0 <- \(x) coalesce(suppressWarnings(as.numeric(x)), 0)
+
+candidate_ids <- model_df |>
+  filter(pos_group %in% c("QB", "RB", "WR", "TE", "DEF")) |>
+  arrange(season, athlete_id, week) |>
+  group_by(season, athlete_id) |>
+  summarise(keep = any(odds_listed, na.rm = TRUE) | any(!is.na(heisman_rank)) |
+                   suppressWarnings(max(last(scrimmage_yds_pos_pct), last(total_td_pos_pct),
+                                        na.rm = TRUE)) >= 0.95,
+            .groups = "drop") |>
+  filter(keep)
+
+keep_cols <- c(
+  # identity / display
+  "season", "week", "game_id", "athlete_id", "athlete_name", "position", "pos_group",
+  "team", "team_conference", "opponent", "opp_conference", "home_away",
+  "kickoff_et", "tv", "is_primetime", "national_broadcast", "conference_game", "is_conf_champ",
+  # game context
+  "team_points", "opp_points", "win", "team_elo_entering", "opp_elo_entering",
+  "team_ap_rank", "opp_ap_rank", "team_cfp_rank", "opp_cfp_rank", "opp_top25", "opp_top10",
+  # single-game box score and percentiles
+  box_cols, "ppa_avg_all", "ppa_avg_pass", "ppa_avg_rush",
+  "game_score_pct", "scrimmage_yds_game_pct", "total_td_game_pct",
+  "passing_yds_game_pct", "rushing_yds_game_pct", "receiving_yds_game_pct",
+  "big_game", "big_game_top25", "big_game_top10", "heisman_moment",
+  # odds entering the week
+  "odds_listed", "odds_american", "odds_implied_prob_novig", "odds_board_rank",
+  # targets only, never features
+  "heisman_rank", "heisman_points", "target_points"
+)
+
+logo_url <- \(id) ifelse(is.na(id), NA_character_,
+                         sprintf("https://a.espncdn.com/i/teamlogos/ncaa/500/%s.png", id))
+
+team_colors <- if (!nrow(team_info)) {
+  tibble(team = character(), team_color = character(), team_alt_color = character())
+} else team_info |>
+  transmute(team = school, team_color = color, team_alt_color = alt_color) |>
+  distinct(team, .keep_all = TRUE)
+
+app_ready <- model_df |>
+  mutate(
+    win = team_points > opp_points,
+    across(any_of(box_cols), num0),
+    team_ap_rank_f = coalesce(team_ap_rank, 26),
+    opp_ap_rank_f  = coalesce(opp_ap_rank, 26),
+    odds_novig_f   = coalesce(odds_implied_prob_novig, 0),
+    team_logo = logo_url(team_id), opp_logo = logo_url(opp_id)
+  ) |>
+  select(any_of(keep_cols), team_ap_rank_f, opp_ap_rank_f, odds_novig_f, team_logo, opp_logo,
+         games_played, starts_with("std_"), ends_with("_pos_pct"), ends_with("_pos_z"), pos_pool_size,
+         -std_touches) |>
+  left_join(team_colors, by = "team", relationship = "many-to-one") |>
+  arrange(season, week, desc(odds_novig_f))
+
+app_games <- app_ready |> semi_join(candidate_ids, by = c("season", "athlete_id"))
+```
+
+```{r app-schedule}
+# Count games and results from the full schedule, including games players missed.
+app_team_games <- completed_regular_games |>
+  distinct(season, week, team, game_id, team_points, opp_points) |>
+  summarise(
+    games = n(),
+    wins = sum(team_points > opp_points),
+    losses = sum(team_points < opp_points),
+    ties = sum(team_points == opp_points),
+    .by = c(season, week, team)
+  ) |>
+  arrange(season, week, team)
+```
+
+```{r join-app-projections}
+# Prepare the weekly model table and attach available predictions to game rows.
+if (inputs$has_forecasts) {
+  weekly_shares <- projections |>
+    select(season, week, athlete_id, starts_with("pred_share_"))
+  app_games <- app_ready |>
+    semi_join(bind_rows(candidate_ids, distinct(weekly_shares, season, athlete_id)),
+              by = c("season", "athlete_id")) |>
+    filter(pos_group %in% c("QB", "RB", "WR", "TE", "DEF")) |>
+    left_join(weekly_shares, by = c("season", "week", "athlete_id"),
+              relationship = "many-to-one")
+} else {
+  for (column in app_share_columns) app_games[[column]] <- rep(NA_real_, nrow(app_games))
+}
+```
+
+```{r export-app}
+# Validate keys and schemas, then publish all four app Parquet files.
+app_vote_shares <- if (inputs$has_forecasts) weekly_shares else {
+  app_games |> select(season, week, athlete_id, starts_with("pred_share_")) |> slice_head(n = 0)
+}
+
+app_tables <- list(
+  app_vote_shares = app_vote_shares,
+  app_games = app_games,
+  app_final_odds = final_odds,
+  app_team_games = app_team_games
+)
+app_keys <- list(
+  app_vote_shares = c("season", "week", "athlete_id"),
+  app_games = c("season", "game_id", "athlete_id"),
+  app_final_odds = c("season", "athlete_id"),
+  app_team_games = c("season", "week", "team")
+)
+required <- list(
+  app_vote_shares = c(app_keys$app_vote_shares, app_share_columns),
+  app_games = c(app_keys$app_games, box_cols, "week", "athlete_name", "position",
+                "pos_group", "team", "team_conference", "team_points", "opp_points",
+                "opponent", "home_away", "kickoff_et", "tv", "team_logo", "opp_logo",
+                "team_color", "team_alt_color", "team_elo_entering", "opp_elo_entering",
+                "team_ap_rank", "opp_ap_rank", "win", "games_played", "std_wins", "std_losses",
+                "game_score_pct", "big_game", "big_game_top25", "big_game_top10",
+                "heisman_moment", "heisman_rank", "heisman_points", "odds_listed",
+                app_share_columns,
+                "odds_american", "odds_novig_f", "odds_board_rank",
+                sub("^std_", "", paste0(pct_stats, "_pos_pct")),
+                sub("^std_", "", paste0(pct_stats, "_pos_z"))),
+  app_final_odds = c(app_keys$app_final_odds, "odds_american_final", "odds_implied_prob_novig_final"),
+  app_team_games = c(app_keys$app_team_games, "games", "wins", "losses", "ties")
+)
+for (name in names(app_tables)) {
+  tbl <- app_tables[[name]]
+  missing <- setdiff(required[[name]], names(tbl))
+  if (length(missing)) stop(name, " is missing: ", paste(missing, collapse = ", "))
+  key <- tbl[app_keys[[name]]]
+  if (anyNA(key) || anyDuplicated(key)) stop(name, " has missing or duplicate keys.")
+}
+stopifnot(nrow(app_games) > 0, nrow(app_team_games) > 0,
+          is.character(app_games$athlete_id), is.character(final_odds$athlete_id),
+          is.numeric(app_games$week), is.numeric(final_odds$odds_implied_prob_novig_final))
+uncovered <- anti_join(distinct(app_games, season, week, team), app_team_games,
+                       by = c("season", "week", "team"))
+if (nrow(uncovered)) warning(nrow(uncovered), " player team-weeks lack a completed schedule row.")
+
+# Serialize every table successfully before replacing published files.
+stage <- tempfile("heisman-stage-", tmpdir = APP_DIR)
+dir_create(stage)
+tryCatch({
+  files <- paste0(names(app_tables), ".parquet")
+  walk2(app_tables, file.path(stage, files), write_parquet)
+  for (file in files) file_move(file.path(stage, file), file.path(APP_DIR, file))
+}, finally = unlink(stage, recursive = TRUE))
+
+tibble(file = file.path(APP_DIR, paste0(names(app_tables), ".parquet")),
+       rows = map_int(app_tables, nrow)) |> knitr::kable()
+```

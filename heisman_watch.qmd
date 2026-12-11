@@ -1,0 +1,1828 @@
+---
+title: "Heisman Vote-Share Modeling"
+author: "Brady Heinig"
+format:
+  html:
+    toc: true
+    embed-resources: true
+    code-fold: true
+    code-line-numbers: true
+    code-summary: "SHOW ME THE CODE!"
+    code-tools: true
+    theme: yeti
+editor: visual
+execute:
+  message: false
+  warning: true
+params:
+  odds_week_offset: 0
+  primetime_hour_et: 19
+  out_dir: "data"
+  run_vote_models: true
+  stats_use_ap_rank: true
+  stats_linear_receiving: false
+  compare_rank_inputs: true
+  prediction_season: null
+  seed: 2026
+---
+
+## Load Data
+
+```{r setup}
+# Read the snapshot created by heisman_collect.qmd. No data pulls run here.
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(tibble)
+library(lubridate)
+library(fs)
+library(arrow)
+library(recipes)
+library(ggplot2)
+
+# Load the data saved by heisman_collect.qmd.
+set.seed(params$seed)
+OUT_DIR <- path_expand(params$out_dir)
+snapshot <- path(OUT_DIR, "heisman_collection.rds")
+
+if (!file_exists(snapshot)) {
+  stop("Render heisman_collect.qmd first. Missing snapshot: ", snapshot)
+}
+
+collected <- readRDS(snapshot)
+
+# Load the data used for wrangling and modeling.
+SEASONS <- collected$seasons
+box <- collected$box
+team_games <- collected$team_games
+ppa <- collected$ppa
+ppa_raw <- collected$ppa_raw
+elo_entering <- collected$elo_entering
+rank_entering <- collected$rank_entering
+media <- collected$media
+roster_pos <- collected$roster_pos
+odds_long <- collected$odds_long
+voting_raw <- collected$voting_raw
+```
+
+## Data Wrangling and Feature Engineering
+
+### Combine player box scores with game context
+
+```{r assemble}
+# Convert API timestamps to UTC before combining the media and schedule times.
+to_utc <- function(x) {
+  if (is.null(x)) return(as_datetime(NA))
+  if (inherits(x, "POSIXt")) return(with_tz(x, "UTC"))
+  ymd_hms(x, quiet = TRUE, tz = "UTC")
+}
+
+# Ratings and poll ranks are keyed by season, season type, week, and team.
+week_keys <- c("season", "season_type", "week")
+team_keys <- c(week_keys, "team")
+opponent_keys <- c(week_keys, "opponent")
+rank_cols <- setdiff(names(rank_entering), team_keys)
+
+# Make separate team and opponent versions of the same lookup.
+# For example, ap_rank becomes team_ap_rank or opp_ap_rank.
+prefix_columns <- function(data, columns, prefix) {
+  rename_with(data, \(name) paste0(prefix, name), all_of(columns))
+}
+
+team_elo <- prefix_columns(elo_entering, "elo_entering", "team_")
+opp_elo <- prefix_columns(elo_entering, "elo_entering", "opp_") |>
+  rename(opponent = team)
+
+team_ranks <- prefix_columns(rank_entering, rank_cols, "team_")
+opp_ranks <- prefix_columns(rank_entering, rank_cols, "opp_") |>
+  rename(opponent = team)
+
+# Start with player box scores that match a scheduled game and team.
+# Keep those rows even when PPA, ratings, ranks, or media data is missing.
+# The join checks catch duplicate lookup rows before they multiply player rows.
+player_games <- box |>
+  inner_join(team_games, by = c("game_id", "team"), relationship = "many-to-one") |>
+  left_join(ppa, by = c(team_keys, "athlete_id", "opponent"),
+            relationship = "many-to-one") |>
+  left_join(team_elo, by = team_keys, relationship = "many-to-one") |>
+  left_join(opp_elo, by = opponent_keys, relationship = "many-to-one") |>
+  left_join(team_ranks, by = team_keys, relationship = "many-to-one") |>
+  left_join(opp_ranks, by = opponent_keys, relationship = "many-to-one") |>
+  left_join(media, by = "game_id", relationship = "many-to-one")
+
+# Prefer the media kickoff time and fall back to the schedule time.
+# Convert to Eastern time before assigning the kickoff window.
+# Flag national broadcasts and whether either team had an entering AP rank.
+national_tv <- paste0(
+  "\\b(ABC|NBC|FOX)\\b|",
+  "\\bCBS\\b(?! Sports Network)|",
+  "\\bESPN\\b(?!\\+| News)"
+)
+
+player_games <- player_games |>
+  mutate(
+    kickoff_utc = coalesce(to_utc(start_time), to_utc(start_date)),
+    kickoff_et = with_tz(kickoff_utc, "America/New_York"),
+    kickoff_weekday = wday(kickoff_et, label = TRUE),
+    kickoff_hour_et = hour(kickoff_et) + minute(kickoff_et) / 60,
+    time_tbd = coalesce(as.logical(is_start_time_tbd),
+                        as.logical(start_time_tbd), FALSE),
+    kickoff_window = case_when(
+      time_tbd ~ NA_character_,
+      kickoff_hour_et < 15 ~ "early",
+      kickoff_hour_et < params$primetime_hour_et ~ "afternoon",
+      TRUE ~ "primetime"
+    ),
+    is_primetime = kickoff_window == "primetime",
+    national_broadcast = str_detect(coalesce(tv, ""), national_tv),
+    team_ranked_ap = !is.na(team_ap_rank),
+    opp_ranked_ap = !is.na(opp_ap_rank)
+  ) |>
+  relocate(
+    season, season_type, week, game_id, kickoff_et, kickoff_window, tv,
+    athlete_id, athlete_name, team, opponent, home_away,
+    team_elo_entering, opp_elo_entering,
+    any_of(c("team_ap_rank", "opp_ap_rank", "team_cfp_rank", "opp_cfp_rank"))
+  ) |>
+  arrange(season, season_type, week, game_id, team, athlete_name)
+
+# Add any missing PPA columns so later modeling chunks can reference them.
+ppa_cols <- c("ppa_avg_all", "ppa_avg_pass", "ppa_avg_rush")
+for (column in setdiff(ppa_cols, names(player_games))) {
+  player_games[[column]] <- rep(NA_real_, nrow(player_games))
+}
+
+# Check that every requested season survived the joins and report row counts.
+missing_seasons <- setdiff(SEASONS, player_games$season)
+if (length(missing_seasons)) {
+  stop("Player-game data missing for: ", paste(missing_seasons, collapse = ", "))
+}
+
+player_games |>
+  count(season, name = "player_games") |>
+  knitr::kable()
+```
+
+### Match voting and odds records to CFBD player IDs
+
+```{r crosswalk}
+
+# Clean names so accents, punctuation, and common suffixes don't affect matching.
+clean_name <- function(x) {
+  x |>
+    str_remove_all("\\*") |>
+    stringi::stri_trans_general("Latin-ASCII") |>
+    str_to_lower() |>
+    str_replace_all("[^a-z ]", "") |>
+    str_squish() |>
+    str_remove("\\s(jr|sr|ii|iii|iv|v)$")
+}
+
+# Build a full-name key and a first-initial-plus-last-name key.
+name_key <- function(x) str_remove_all(clean_name(x), " ")
+
+init_key <- function(x) {
+  name <- clean_name(x)
+  paste0(str_sub(name, 1, 1), "_", word(name, -1))
+}
+
+# Make one lookup row per CFBD athlete and season.
+# Total yards break ties when multiple athletes match the same source name.
+yard_cols <- c("passing_yds", "rushing_yds", "receiving_yds")
+
+candidates <- player_games |>
+  mutate(game_yards = rowSums(
+    across(any_of(yard_cols), \(x) suppressWarnings(as.numeric(x))),
+    na.rm = TRUE
+  )) |>
+  group_by(season, athlete_id) |>
+  summarise(
+    athlete_name = first(athlete_name),
+    team = first(team),
+    production = sum(game_yards),
+    .groups = "drop"
+  ) |>
+  mutate(k_full = name_key(athlete_name), k_init = init_key(athlete_name))
+
+# Add known spelling differences here. Overrides take priority over automatic matches.
+name_overrides <- tribble(
+  ~season, ~src_name,           ~cfbd_name,
+  2020,    "Micale Cunningham", "Malik Cunningham"
+)
+
+# Recognize common nickname pairs in either direction.
+nick_pairs <- c(
+  "jake jacob", "nate nathan", "nick nicholas", "matt matthew", "mike michael",
+  "chris christopher", "tony anthony", "tom thomas", "will william", "bill william",
+  "bob robert", "rob robert", "jim james", "jimmy james", "joe joseph",
+  "dan daniel", "danny daniel", "ben benjamin", "sam samuel", "alex alexander",
+  "zach zachary", "zack zachary", "josh joshua", "tim timothy", "ed edward",
+  "andy andrew", "drew andrew", "greg gregory", "pat patrick", "ricky richard",
+  "rick richard", "dave david", "jon jonathan", "steve stephen", "cj calvin"
+)
+
+# For initial-based matches, require a similar first name, a shared prefix,
+# or a known nickname. Short names get a stricter spelling tolerance.
+first_compatible <- function(source, candidate) {
+  source <- word(clean_name(source), 1)
+  candidate <- word(clean_name(candidate), 1)
+
+  distance <- mapply(\(a, b) utils::adist(a, b)[1, 1],
+                     source, candidate, USE.NAMES = FALSE)
+  shorter <- pmin(nchar(source), nchar(candidate))
+
+  close_spelling <- distance <= if_else(shorter <= 4, 1, 2)
+  shared_prefix <- shorter >= 3 &
+    (startsWith(source, candidate) | startsWith(candidate, source))
+  known_nickname <- paste(source, candidate) %in% nick_pairs |
+    paste(candidate, source) %in% nick_pairs
+
+  close_spelling | shared_prefix | known_nickname
+}
+
+# Keep the highest-production athlete when a matching pass returns multiple hits.
+best_match <- function(hits) {
+  hits |>
+    slice_max(production, n = 1, with_ties = FALSE, by = src_id)
+}
+
+# Match each distinct voting or odds record to a CFBD athlete ID.
+match_players <- function(src, use_team = FALSE) {
+  src <- src |>
+    distinct() |>
+    mutate(
+      src_id = row_number(),
+      k_full = name_key(src_name),
+      k_init = init_key(src_name)
+    )
+
+  # Apply manual overrides first.
+  matched <- src |>
+    inner_join(name_overrides, by = c("season", "src_name")) |>
+    inner_join(
+      select(candidates, season, cfbd_name = athlete_name, athlete_id, production),
+      by = c("season", "cfbd_name")
+    ) |>
+    best_match() |>
+    mutate(match_type = "override")
+
+  # Voting records try team-aware matches first. Odds records match by name.
+  passes <- if (use_team) {
+    tribble(
+      ~key,     ~check_team, ~label,
+      "k_full", TRUE,        "name+team",
+      "k_init", TRUE,        "initial+team",
+      "k_full", FALSE,       "name"
+    )
+  } else {
+    tribble(
+      ~key,     ~check_team, ~label,
+      "k_full", FALSE,       "name",
+      "k_init", FALSE,       "initial+last"
+    )
+  }
+
+  # Each pass works only on records that still need a match.
+  for (i in seq_len(nrow(passes))) {
+    remaining <- anti_join(src, matched, by = "src_id")
+    if (!nrow(remaining)) break
+
+    key <- passes$key[i]
+    join_keys <- c("season", key, if (passes$check_team[i]) "team")
+    hits <- remaining |>
+      inner_join(candidates, by = join_keys, relationship = "many-to-many")
+
+    if (key == "k_init") {
+      hits <- filter(hits, first_compatible(src_name, athlete_name))
+    }
+
+    matched <- bind_rows(
+      matched,
+      best_match(hits) |> mutate(match_type = passes$label[i])
+    )
+  }
+
+  # Keep unmatched source rows so the match report can flag them for review.
+  src |>
+    left_join(select(matched, src_id, athlete_id, match_type), by = "src_id") |>
+    select(-k_full, -k_init)
+}
+```
+
+### Join Heisman votes to players
+
+```{r voting}
+# Read vote ranks and points by player and season.
+voting <- voting_raw |>
+  filter(as.integer(Year) %in% SEASONS) |>
+  transmute(
+    season = as.integer(Year), src_name = Player,
+    team   = recode(School, "Miami (FL)" = "Miami", "Brigham Young" = "BYU", "Pitt" = "Pittsburgh"),
+    heisman_rank = as.integer(Rk), heisman_points = readr::parse_number(as.character(Tot))
+  )
+
+voting_xwalk <- voting |> select(season, src_name, team) |> match_players(use_team = TRUE)
+
+voting_by_id <- voting |>
+  left_join(voting_xwalk, by = c("season", "src_name", "team")) |>
+  filter(!is.na(athlete_id)) |>
+  distinct(season, athlete_id, heisman_rank, heisman_points)
+```
+
+### **Align odds boards to game weeks and player IDs**
+
+```{r odds-merge}
+# Keep odds for seasons in the game data and use the same season column name.
+odds <- odds_long |>
+  filter(year %in% player_games$season) |>
+  rename(season = year)
+
+# Find the last regular-season odds week for each season.
+week_offset <- params$odds_week_offset
+
+last_regular_week <- odds |>
+  filter(phase == "Regular season") |>
+  summarise(last_week = max(week, na.rm = TRUE) + week_offset, .by = season)
+
+# Assign each board the week it takes effect.
+# If multiple boards take effect in the same week, keep the latest one.
+boards <- odds |>
+  distinct(season, phase, snapshot, snapshot_order, week) |>
+  left_join(last_regular_week, by = "season") |>
+  mutate(eff_week = case_when(
+    phase == "Preseason"                 ~ 1,
+    phase == "Regular season"            ~ week + week_offset,
+    snapshot == "ConfChamp"              ~ last_week + 1,
+    str_detect(snapshot, "Announcement") ~ last_week + 2
+  )) |>
+  filter(!is.na(eff_week)) |>
+  slice_max(snapshot_order, n = 1, with_ties = FALSE,
+            by = c(season, eff_week)) |>
+  select(season, odds_snapshot = snapshot, eff_week)
+
+# Match the names listed in the odds data to CFBD player IDs.
+odds_xwalk <- odds |>
+  distinct(season, src_name = player) |>
+  match_players()
+
+# Rescale implied probabilities to sum to 100% on each retained board.
+# Rank candidates on the full board before dropping unmatched names.
+# If duplicate names map to one player on a board, keep the higher probability.
+odds_by_id <- odds |>
+  semi_join(boards, by = c("season", "snapshot" = "odds_snapshot")) |>
+  mutate(
+    odds_implied_prob_novig = implied_prob / sum(implied_prob, na.rm = TRUE),
+    odds_board_rank = min_rank(desc(implied_prob)),
+    .by = c(season, snapshot)
+  ) |>
+  left_join(odds_xwalk, by = c("season", "player" = "src_name")) |>
+  filter(!is.na(athlete_id)) |>
+  slice_max(implied_prob, n = 1, with_ties = FALSE,
+            by = c(season, snapshot, athlete_id)) |>
+  transmute(
+    season, odds_snapshot = snapshot, athlete_id,
+    odds_american, odds_implied_prob_novig, odds_board_rank
+  )
+
+# Save the announcement-week board for the app when available.
+# Fall back to the conference championship board for that season.
+final_odds <- odds_by_id |>
+  filter(odds_snapshot %in% c("Week ofAnnouncement", "ConfChamp")) |>
+  filter(
+    odds_snapshot == if (any(odds_snapshot == "Week ofAnnouncement")) {
+      "Week ofAnnouncement"
+    } else {
+      "ConfChamp"
+    },
+    .by = season
+  ) |>
+  transmute(
+    season, athlete_id,
+    odds_american_final = odds_american,
+    odds_implied_prob_novig_final = odds_implied_prob_novig
+  )
+```
+
+```{r match-report}
+# Review unmatched names and fuzzy matches before joining.
+xwalks <- bind_rows(voting = voting_xwalk, odds = odds_xwalk, .id = "source")
+
+count(xwalks, source, match_type = coalesce(match_type, "UNMATCHED"))
+
+xwalks |> filter(is.na(athlete_id)) |> select(source, season, src_name, any_of("team"))
+
+xwalks |>
+  filter(match_type %in% c("initial+team", "initial+last", "name")) |>
+  left_join(select(candidates, season, athlete_id, cfbd_name = athlete_name, cfbd_team = team),
+            by = c("season", "athlete_id")) |>
+  distinct(season, src_name, cfbd_name, cfbd_team, match_type)
+
+missing_winners <- voting |>
+  filter(heisman_rank == 1L) |>
+  anti_join(filter(voting_xwalk, !is.na(athlete_id)), by = c("season", "src_name", "team"))
+if (nrow(missing_winners)) {
+  warning("Unmatched Heisman winner(s): ", paste(missing_winners$src_name, collapse = ", "))
+}
+```
+
+### Attach weekly odds and historical votes to player-game rows
+
+```{r join}
+# Keep the regular-season player-game rows used in the analysis.
+regular_games <- player_games |>
+  filter(season_type == "regular")
+
+# Find the most recent odds board in effect by each game week.
+# Weeks before the first available board keep a missing odds snapshot.
+week_board <- regular_games |>
+  distinct(season, week) |>
+  left_join(
+    boards,
+    by = join_by(season, closest(week >= eff_week)),
+    relationship = "many-to-one"
+  ) |>
+  select(season, week, odds_snapshot)
+
+# Attach the weekly board, the player's odds on that board, and their final
+# voting results. Left joins keep players even when odds or votes are missing.
+pg <- regular_games |>
+  left_join(week_board, by = c("season", "week"),
+            relationship = "many-to-one") |>
+  left_join(odds_by_id, by = c("season", "odds_snapshot", "athlete_id"),
+            relationship = "many-to-one") |>
+  left_join(voting_by_id, by = c("season", "athlete_id"),
+            relationship = "many-to-one") |>
+  mutate(odds_listed = !is.na(odds_american))
+
+# Confirm that the joins preserved one row per regular-season input row.
+stopifnot(nrow(pg) == nrow(regular_games))
+```
+
+### Assign each player a position for the season
+
+```{r positions}
+# Standardize the roster fields and treat "?" as a missing position.
+roster_positions <- roster_pos |>
+  transmute(
+    season, athlete_id,
+    position = na_if(position_roster, "?"),
+    priority = 1L
+  )
+
+# Use cached PPA positions as a fallback. Some caches lack position data,
+# so start with an empty table with the expected columns.
+ppa_positions <- tibble(
+  season = integer(), athlete_id = character(),
+  position = character(), priority = integer()
+)
+
+if ("position" %in% names(ppa_raw)) {
+  ppa_positions <- ppa_raw |>
+    rename(any_of(c(athlete_id = "id"))) |>
+    transmute(
+      season,
+      athlete_id = as.character(athlete_id),
+      position,
+      priority = 2L
+    )
+}
+
+# For each player-season, prefer the roster source, then the most frequent
+# position in that source. Break any remaining ties alphabetically.
+pos_lookup <- bind_rows(roster_positions, ppa_positions) |>
+  filter(!is.na(position)) |>
+  count(season, athlete_id, priority, position) |>
+  arrange(priority, desc(n), position) |>
+  distinct(season, athlete_id, .keep_all = TRUE) |>
+  transmute(
+    season, athlete_id, position,
+    pos_group = case_when(
+      position %in% c("QB", "WR", "TE") ~ position,
+      position %in% c("RB", "FB") ~ "RB",
+      position %in% c("DB", "CB", "S", "LB", "DL", "DE", "DT", "NT",
+                      "EDGE", "OLB", "ILB") ~ "DEF",
+      position %in% c("K", "PK", "P", "LS") ~ "ST",
+      position %in% c("OL", "OT", "OG", "G", "C", "T") ~ "OL",
+      TRUE ~ "OTHER"
+    )
+  )
+
+# Attach the season position to every game row for that player.
+pg <- pg |>
+  left_join(pos_lookup, by = c("season", "athlete_id"),
+            relationship = "many-to-one")
+```
+
+## Build player and team features
+
+### Create season-to-date features
+
+```{r std-features}
+# Convert box-score values to numbers. Treat missing or nonnumeric values as zero.
+num0 <- function(x) coalesce(suppressWarnings(as.numeric(x)), 0)
+
+# List the game stats to add up through each week.
+production_cols <- c(
+  "passing_yds", "passing_td", "passing_int", "passing_attempts",
+  "passing_completions", "rushing_yds", "rushing_td", "rushing_car",
+  "receiving_yds", "receiving_td", "receiving_rec", "interceptions_int",
+  "defensive_sacks", "defensive_tfl", "defensive_td",
+  "kick_returns_td", "punt_returns_td", "fumbles_lost"
+)
+
+model_df <- pg |>
+  # Sort chronologically before calculating a player's running totals.
+  arrange(athlete_id, season, week) |>
+  mutate(
+    # Add up production and count game appearances within each player-season.
+    across(all_of(production_cols), \(x) cumsum(num0(x)), .names = "std_{.col}"),
+    games_played = row_number(),
+
+    # Count wins, losses, wins over AP-ranked opponents, and televised games.
+    std_wins = cumsum(team_points > opp_points),
+    std_losses = cumsum(team_points < opp_points),
+    std_ranked_wins = cumsum(team_points > opp_points & !is.na(opp_ap_rank)),
+    std_primetime = cumsum(coalesce(is_primetime, FALSE)),
+    std_national = cumsum(coalesce(national_broadcast, FALSE)),
+
+    # Combine cumulative stats and calculate passing efficiency.
+    # Using at least one pass attempt in the denominator avoids division by zero.
+    std_total_td = std_passing_td + std_rushing_td + std_receiving_td +
+      std_defensive_td + std_kick_returns_td + std_punt_returns_td,
+    std_cmp_pct = std_passing_completions / pmax(std_passing_attempts, 1),
+    std_ypa = std_passing_yds / pmax(std_passing_attempts, 1),
+    std_scrimmage_yds = std_passing_yds + std_rushing_yds + std_receiving_yds,
+    std_touches = std_passing_attempts + std_rushing_car + std_receiving_rec,
+
+    # Save final Heisman points as the outcome. Unmatched vote totals become zero.
+    target_points = coalesce(heisman_points, 0),
+    .by = c(season, athlete_id)
+  )
+```
+
+### Compare players with positional peers
+
+```{r pos-pct}
+# List the season totals to compare and the minimum usage for each position.
+pct_stats <- c(
+  "std_passing_yds", "std_passing_td", "std_rushing_yds", "std_rushing_td",
+  "std_receiving_yds", "std_receiving_td", "std_scrimmage_yds", "std_total_td",
+  "std_defensive_td", "std_kick_returns_td", "std_punt_returns_td"
+)
+min_touches <- c(QB = 10, RB = 5, WR = 2, TE = 1)
+MIN_POOL <- 5
+
+# A percentile is the share of qualified peers at or below the player's value.
+# This helper is also used later for single-game comparisons.
+pool_pct <- function(x, qualified, min_n = MIN_POOL) {
+  peers <- x[qualified %in% TRUE]
+  if (length(peers) < min_n) return(rep(NA_real_, length(x)))
+  ecdf(peers)(x)
+}
+
+# A z-score measures how many standard deviations a player is from the peer mean.
+# Leave it missing when there are too few peers or their values have no spread.
+pool_z <- function(x, qualified, min_n = MIN_POOL) {
+  peers <- x[qualified %in% TRUE & is.finite(x)]
+  if (length(peers) < min_n) return(rep(NA_real_, length(x)))
+
+  spread <- sd(peers)
+  if (!is.finite(spread) || spread == 0) return(rep(NA_real_, length(x)))
+
+  (x - mean(peers)) / spread
+}
+
+# Create one comparison row per player and week, including byes.
+# Carry totals forward after a player debuts. Pre-debut weeks start at zero.
+carry_cols <- c("games_played", "std_touches", pct_stats)
+
+pos_pct <- model_df |>
+  filter(!is.na(pos_group)) |>
+  select(season, week, athlete_id, pos_group, all_of(carry_cols)) |>
+  distinct(season, week, athlete_id, .keep_all = TRUE) |>
+  group_by(season) |>
+  complete(week, nesting(athlete_id, pos_group)) |>
+  group_by(season, athlete_id) |>
+  arrange(week, .by_group = TRUE) |>
+  fill(all_of(carry_cols), .direction = "down") |>
+  ungroup() |>
+  mutate(across(all_of(carry_cols), \(x) coalesce(x, 0))) |>
+
+  # Count observed weeks and set the minimum usage needed to qualify as a peer.
+  # QB, RB, WR, and TE use touches. Other positions use games played.
+  mutate(week_index = dense_rank(week), .by = season) |>
+  mutate(
+    qualified = if_else(
+      pos_group %in% names(min_touches),
+      std_touches >= unname(min_touches[pos_group]) * week_index,
+      games_played >= 0.5 * week_index
+    ),
+    receiving_yds_pg = if_else(games_played > 0,
+                               std_receiving_yds / games_played, NA_real_),
+    receiving_td_pg = if_else(games_played > 0,
+                              std_receiving_td / games_played, NA_real_)
+  ) |>
+
+  # Compare each player with the qualified peers in their season, week, and position.
+  mutate(
+    pos_pool_size = sum(qualified),
+    across(all_of(pct_stats), \(x) pool_pct(x, qualified),
+           .names = "{sub('^std_', '', .col)}_pos_pct"),
+    across(c(all_of(pct_stats), receiving_yds_pg, receiving_td_pg),
+           \(x) pool_z(x, qualified),
+           .names = "{sub('^std_', '', .col)}_pos_z"),
+    .by = c(season, week, pos_group)
+  ) |>
+  select(season, week, athlete_id, pos_pool_size,
+         ends_with("_pos_pct"), ends_with("_pos_z"))
+
+# Attach comparisons to game rows and keep pos_pct for the weekly forecast join.
+model_df <- model_df |>
+  left_join(pos_pct, by = c("season", "week", "athlete_id"),
+            relationship = "many-to-one")
+```
+
+```{r game-pct}
+# Set the standout cutoff and minimum opportunities for each offensive position.
+BIG_GAME_PCT <- 0.90
+min_game_touches <- c(QB = 10, RB = 8, WR = 3, TE = 2)
+
+# Build one stat line per player-game. Opportunities include pass attempts,
+# carries, and catches. Offensive TDs include passing, rushing, and receiving.
+game_stats <- model_df |>
+  filter(!is.na(pos_group)) |>
+  transmute(
+    season, week, game_id, athlete_id, pos_group,
+    g_passing_yds = num0(passing_yds),
+    g_passing_td = num0(passing_td),
+    g_rushing_yds = num0(rushing_yds),
+    g_rushing_td = num0(rushing_td),
+    g_receiving_yds = num0(receiving_yds),
+    g_receiving_td = num0(receiving_td),
+    g_scrimmage_yds = g_passing_yds + g_rushing_yds + g_receiving_yds,
+    g_total_td = g_passing_td + g_rushing_td + g_receiving_td,
+    g_tackles = num0(defensive_tot),
+    g_tfl = num0(defensive_tfl),
+    g_sacks = num0(defensive_sacks),
+    g_ints = num0(interceptions_int),
+    opportunities = num0(passing_attempts) + num0(rushing_car) + num0(receiving_rec),
+
+    # Qualify offensive players by usage and defenders by recorded production.
+    qualified = case_when(
+      pos_group %in% names(min_game_touches) ~
+        opportunities >= unname(min_game_touches[pos_group]),
+      pos_group == "DEF" ~ g_tackles + g_tfl + g_sacks + g_ints > 0,
+      TRUE ~ FALSE
+    )
+  )
+
+# Compute stat percentiles against qualified peers at the same position that week.
+# Defense scores remain available for historical dashboard views.
+stat_cols <- grep("^g_", names(game_stats), value = TRUE)
+
+game_pct <- game_stats |>
+  mutate(
+    game_pool_size = sum(qualified),
+    across(all_of(stat_cols), \(x) pool_pct(x, qualified),
+           .names = "{sub('^g_', '', .col)}_game_pct"),
+
+    # Balance yards and touchdowns on offense. Use defensive box-score stats on defense.
+    composite = case_when(
+      pos_group %in% names(min_game_touches) ~
+        (scrimmage_yds_game_pct + total_td_game_pct) / 2,
+      pos_group == "DEF" ~
+        (tackles_game_pct + tfl_game_pct + sacks_game_pct + ints_game_pct) / 4
+    ),
+
+    # Rank the composite among qualified players only, using average ranks for ties.
+    # The half-rank adjustment places tied identical performances at 0.50.
+    qualified_score = if_else(qualified, composite, NA_real_),
+    game_score_pct = (rank(qualified_score, na.last = "keep") - 0.5) /
+      pmax(sum(!is.na(qualified_score)), 1),
+    .by = c(season, week, pos_group)
+  ) |>
+  select(game_id, athlete_id, game_pool_size, ends_with("_game_pct"), game_score_pct)
+
+# Flag standout games and add opponent and broadcast context.
+model_df <- model_df |>
+  left_join(game_pct, by = c("game_id", "athlete_id"), relationship = "many-to-one") |>
+  mutate(
+    opp_top25 = opp_ap_rank %in% 1:25 | opp_cfp_rank %in% 1:25,
+    opp_top10 = opp_ap_rank %in% 1:10 | opp_cfp_rank %in% 1:10,
+    big_game = coalesce(game_score_pct >= BIG_GAME_PCT, FALSE),
+    big_game_top25 = big_game & opp_top25,
+    big_game_top10 = big_game & opp_top10,
+    heisman_moment = big_game_top25 &
+      (coalesce(is_primetime, FALSE) | coalesce(national_broadcast, FALSE))
+  ) |>
+  arrange(season, athlete_id, week) |>
+  mutate(
+    # Accumulate standout games and track the player's best and average scores.
+    std_games_vs_top25 = cumsum(opp_top25),
+    std_big_games = cumsum(big_game),
+    std_big_games_top25 = cumsum(big_game_top25),
+    std_big_games_top10 = cumsum(big_game_top10),
+    std_heisman_moments = cumsum(heisman_moment),
+    std_best_game_pct = cummax(coalesce(game_score_pct, 0)),
+    std_best_game_pct_top25 = cummax(if_else(opp_top25, coalesce(game_score_pct, 0), 0)),
+    std_avg_game_pct = cummean(coalesce(game_score_pct, 0)),
+    .by = c(season, athlete_id)
+  )
+```
+
+## Train and evaluate models
+
+```{r model-setup}
+#| eval: !expr params$run_vote_models
+
+# Use the forecast season from the YAML header, or the latest season in the data.
+current_season <- params$prediction_season %||% max(model_df$season)
+
+# Restrict model training and forecasts to these offensive position groups.
+model_positions <- c("QB", "RB", "WR", "TE")
+```
+
+```{r model-features}
+#| eval: !expr params$run_vote_models
+
+# List the direct football predictors for the XGBoost ranker.
+# AP rank is the direct team-quality input.
+stat_features <- c(
+  "team_ap_rank_f", "std_games_vs_top25", "std_big_games",
+  "std_big_games_top25", "std_big_games_top10", "std_primetime", "std_national",
+  "std_passing_yds", "std_passing_td", "std_passing_int", "std_cmp_pct", "std_ypa",
+  "std_rushing_yds", "std_rushing_td", "std_receiving_yds", "std_receiving_td",
+  "std_scrimmage_yds", "std_total_td", "std_defensive_sacks", "std_interceptions_int",
+  "std_best_game_pct", "std_best_game_pct_top25", "std_avg_game_pct",
+  "scrimmage_ypg", "total_td_pg", "pass_ypg", "rush_ypg", "rec_ypg",
+  "game_score_pct", "scrimmage_yds_pos_pct", "total_td_pos_pct",
+  "passing_yds_pos_pct", "passing_td_pos_pct",
+  "rushing_yds_pos_pct", "rushing_td_pos_pct", "ppa_avg_all",
+  "is_qb", "is_rb", "is_wr"
+)
+
+# Standardize these stats against players at the same position, season, and week.
+z_source_cols <- c(
+  "std_scrimmage_yds", "std_total_td",
+  "std_passing_yds", "std_passing_td", "std_passing_int",
+  "std_rushing_yds", "std_rushing_td",
+  "std_defensive_sacks", "std_defensive_tfl", "std_interceptions_int",
+  "scrimmage_ypg", "total_td_pg", "std_ypa", "std_cmp_pct",
+  "std_best_game_pct", "std_avg_game_pct", "std_ppa_avg"
+)
+
+# Use qualified-peer z-scores for receiving totals and per-game rates.
+# Also measure the player's share of team receiving production.
+receiving_z_features <- c(
+  "receiving_yds_pos_z", "receiving_td_pos_z",
+  "receiving_yds_pg_pos_z", "receiving_td_pg_pos_z"
+)
+team_share_features <- c("team_receiving_yds_share", "team_receiving_td_share")
+
+# Combine direct stats, position comparisons, and recent form.
+# The stats-plus-odds run adds log implied probability later.
+stats_only_features <- c(
+  stat_features,
+  paste0("z_", z_source_cols),
+  "z_scrimmage_ypg_chg3", "z_total_td_pg_chg3", "game_score_roll3", "ppa_roll3",
+  receiving_z_features,
+  team_share_features
+)
+```
+
+### Prepare weekly model features and vote shares
+
+```{r model-prep}
+#| eval: !expr params$run_vote_models
+
+# Convert cumulative stats to per-game rates and encode position as 0/1.
+# Floor the implied probability so unlisted players have finite log odds.
+engineer_features <- function(d) {
+  d |>
+    mutate(
+      across(where(is.logical) & !any_of("keep"), as.numeric),
+      gp = pmax(games_played, 1),
+      scrimmage_ypg = std_scrimmage_yds / gp,
+      total_td_pg = std_total_td / gp,
+      pass_ypg = std_passing_yds / gp,
+      rush_ypg = std_rushing_yds / gp,
+      rec_ypg = std_receiving_yds / gp,
+      is_qb = as.numeric(pos_group == "QB"),
+      is_rb = as.numeric(pos_group == "RB"),
+      is_wr = as.numeric(pos_group %in% c("WR", "TE")),
+      log_odds_novig = log(pmax(coalesce(odds_novig_f, 0), 1e-4))
+    ) |>
+    select(-gp)
+}
+
+# Measure how far each player's stat is from their position's weekly average.
+# For groups with no usable spread, score observed values as zero and keep NAs.
+add_position_zscores <- function(d, cols = z_source_cols) {
+  z_score <- function(x) {
+    spread <- sd(x, na.rm = TRUE)
+    if (is.na(spread) || spread == 0) return(if_else(is.na(x), NA_real_, 0))
+    (x - mean(x, na.rm = TRUE)) / spread
+  }
+
+  d |>
+    mutate(
+      across(all_of(cols), z_score, .names = "z_{.col}"),
+      .by = c(season, week, pos_group)
+    )
+}
+
+# Calculate season-to-date PPA and averages over the last three game rows.
+# Skip missing values. Leave the average missing if there are no observations.
+add_rolling <- function(d) {
+  last_three <- function(x) rowMeans(cbind(x, lag(x), lag(x, 2)), na.rm = TRUE)
+
+  d |>
+    arrange(season, athlete_id, week) |>
+    mutate(
+      std_ppa_avg = cumsum(coalesce(ppa_avg_all, 0)) / cumsum(!is.na(ppa_avg_all)),
+      ppa_roll3 = last_three(ppa_avg_all),
+      game_score_roll3 = last_three(game_score_pct),
+      .by = c(season, athlete_id)
+    ) |>
+    mutate(across(c(std_ppa_avg, ppa_roll3, game_score_roll3),
+                  \(x) if_else(is.finite(x), x, NA_real_)))
+}
+
+# Build features for the full weekly field before filtering to candidates.
+# Momentum compares this week's position z-score with three weekly rows earlier.
+build_features <- function(d) {
+  d |>
+    engineer_features() |>
+    add_position_zscores() |>
+    arrange(season, athlete_id, week) |>
+    mutate(
+      z_scrimmage_ypg_chg3 = z_scrimmage_ypg - lag(z_scrimmage_ypg, 3),
+      z_total_td_pg_chg3 = z_total_td_pg - lag(z_total_td_pg, 3),
+      .by = c(season, athlete_id)
+    )
+}
+
+# Flag position leaders in yards or touchdowns for both model runs.
+# Require positive production. Ties at the cutoff can include extra players.
+prune_candidates <- function(d, top_off = 25) {
+  d |>
+    mutate(
+      keep = ((min_rank(desc(std_scrimmage_yds)) <= top_off &
+                 std_scrimmage_yds > 0) %in% TRUE) |
+             ((min_rank(desc(std_total_td)) <= top_off &
+                 std_total_td > 0) %in% TRUE),
+      .by = c(season, week, pos_group)
+    )
+}
+
+# Give all candidates in the same season-week a shared group ID.
+make_group_id <- function(d) {
+  d |>
+    mutate(group_id = as.integer(interaction(season, week, drop = TRUE, lex.order = TRUE)))
+}
+
+# Turn final vote points into shares within each week's candidate pool.
+# Drop pools with no observed vote points because they have no share target.
+prep_target <- function(d, season_totals) {
+  d |>
+    left_join(season_totals, by = "season") |>
+    mutate(target_points = coalesce(target_points, 0)) |>
+    mutate(group_points = sum(target_points), .by = c(season, week)) |>
+    filter(group_points > 0) |>
+    mutate(share = target_points / group_points) |>
+    arrange(season, week, athlete_id) |>
+    make_group_id()
+}
+
+# Convert raw model scores to shares that sum to one within each season-week.
+group_softmax <- function(scores, group_id) {
+  weights <- exp(scores - max(scores))
+  totals <- rowsum(weights, group_id, reorder = FALSE)
+  weights / totals[match(group_id, unique(group_id)), 1]
+}
+```
+
+```{r model-inputs}
+#| eval: !expr params$run_vote_models
+
+# Keep each offensive player's latest game row per week, then calculate rolling form.
+game_features <- model_df |>
+  filter(pos_group %in% model_positions) |>
+  arrange(season, week, athlete_id, desc(games_played), game_id) |>
+  distinct(season, week, athlete_id, .keep_all = TRUE) |>
+  select(season, week, athlete_id, athlete_name, team, pos_group, games_played,
+         target_points, any_of(c(stat_features, z_source_cols))) |>
+  add_rolling() |>
+  rename(last_game_week = week)
+
+# Accumulate team receiving yards and touchdowns using all player-game rows.
+team_receiving <- model_df |>
+  summarise(
+    team_rec_yds = sum(as.numeric(receiving_yds), na.rm = TRUE),
+    team_rec_td = sum(as.numeric(receiving_td), na.rm = TRUE),
+    .by = c(season, team, week)
+  ) |>
+  arrange(season, team, week) |>
+  mutate(across(c(team_rec_yds, team_rec_td), cumsum), .by = c(season, team)) |>
+  rename(team_week = week)
+
+# Find the latest published AP poll through each forecast week.
+# Match the team after choosing the poll so teams that dropped out stay unranked.
+ap_ranks <- rank_entering |>
+  filter(season_type == "regular", !is.na(ap_rank)) |>
+  transmute(season, poll_week = week, team, ap_rank)
+ap_poll_weeks <- distinct(ap_ranks, season, poll_week)
+
+# Create one row per player and observed week after debut using the latest game.
+model_weeks <- distinct(model_df, season, week)
+
+model_games <- game_features |>
+  distinct(season, athlete_id) |>
+  inner_join(model_weeks, by = "season", relationship = "many-to-many") |>
+  inner_join(
+    game_features,
+    by = join_by(season, athlete_id, closest(week >= last_game_week)),
+    relationship = "many-to-one"
+  ) |>
+  # Refresh team rank even when the player has no new box score.
+  left_join(ap_poll_weeks, by = join_by(season, closest(week >= poll_week)),
+            relationship = "many-to-one") |>
+  left_join(ap_ranks, by = join_by(season, poll_week, team),
+            relationship = "many-to-one") |>
+  mutate(team_ap_rank_f = coalesce(ap_rank, 26)) |>
+  # Add weekly receiving z-scores and calculate the player's share of team production.
+  left_join(
+    select(pos_pct, season, week, athlete_id, all_of(receiving_z_features)),
+    by = join_by(season, week, athlete_id),
+    relationship = "many-to-one"
+  ) |>
+  left_join(
+    team_receiving,
+    by = join_by(season, team, closest(week >= team_week)),
+    relationship = "many-to-one"
+  ) |>
+  mutate(
+    team_receiving_yds_share = std_receiving_yds / na_if(team_rec_yds, 0),
+    team_receiving_td_share = std_receiving_td / na_if(team_rec_td, 0)
+  ) |>
+  # Attach the most recent odds board available through each week.
+  left_join(
+    boards, by = join_by(season, closest(week >= eff_week)),
+    relationship = "many-to-one"
+  ) |>
+  left_join(
+    odds_by_id, by = join_by(season, odds_snapshot, athlete_id),
+    relationship = "many-to-one"
+  ) |>
+  mutate(
+    odds_listed = !is.na(odds_american),
+    odds_novig_f = coalesce(odds_implied_prob_novig, 0)
+  )
+
+# Flag the top 25 per position by yards or touchdowns, then build features
+# across the full player pool before filtering to flagged candidates.
+app_flagged <- model_games |>
+  prune_candidates(top_off = 25) |>
+  build_features()
+
+# Count each offensive player's final vote points once per historical season.
+season_totals <- model_games |>
+  filter(season < current_season) |>
+  distinct(season, athlete_id, target_points) |>
+  summarise(season_total_points = sum(target_points), .by = season) |>
+  filter(season_total_points > 0)
+
+# Build vote-share targets for historical candidates and forecast rows for this season.
+hist_flagged <- semi_join(app_flagged, season_totals, by = "season")
+
+df <- hist_flagged |>
+  filter(keep) |>
+  select(-keep) |>
+  prep_target(season_totals)
+
+current_games <- app_flagged |>
+  filter(season == current_season, keep) |>
+  select(-keep)
+
+# Hold out one season at a time and reuse the same folds across all models.
+if (n_distinct(df$season) < 2L) {
+  stop("Vote modeling requires at least two labeled training seasons.")
+}
+
+cv_folds <- rsample::group_vfold_cv(df, group = season)$splits
+held_out_seasons <- map_int(cv_folds, \(split) unique(rsample::assessment(split)$season))
+cv_folds <- cv_folds[order(held_out_seasons)]
+
+# Show how many rows are available for training and forecasting.
+tibble(
+  training_rows = nrow(df),
+  forecast_rows = nrow(current_games),
+  historical_seasons = n_distinct(df$season),
+  forecast_season = current_season
+)
+```
+
+### Explore the weekly model data
+
+```{r model-eda}
+#| eval: !expr params$run_vote_models
+
+# Combine the candidate rows used for training and forecasting.
+eda_candidates <- bind_rows(
+  mutate(df, sample = "Historical training data"),
+  mutate(current_games, sample = "Forecast season")
+) |>
+  select(sample, season, week, athlete_id, odds_listed)
+
+# Count distinct candidates per week in the training and forecast pools.
+eda_candidates |>
+  summarise(candidates = n_distinct(athlete_id), .by = c(sample, season, week)) |>
+  ggplot(aes(week, candidates, group = season)) +
+  geom_line(color = "#16213F", alpha = 0.6) +
+  facet_wrap(vars(sample)) +
+  labs(title = "Weekly candidate pool size", x = "Week", y = "Candidates") +
+  theme_minimal()
+
+# Show the share of candidates with listed odds in each week.
+eda_candidates |>
+  summarise(coverage = mean(odds_listed == 1), .by = c(sample, week)) |>
+  ggplot(aes(week, coverage, color = sample)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(title = "Odds coverage among weekly candidates",
+       x = "Week", y = "Candidates with listed odds", color = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# Count each vote-getter once to show how much of the matched ballot went to the leader.
+model_games |>
+  filter(season < current_season, target_points > 0) |>
+  distinct(season, athlete_id, target_points) |>
+  summarise(leader_share = max(target_points) / sum(target_points), .by = season) |>
+  ggplot(aes(factor(season), leader_share)) +
+  geom_col(fill = "#16213F") +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(title = "Vote share of the leading matched candidate",
+       x = "Season", y = "Share of matched offensive vote points") +
+  theme_minimal()
+```
+
+### Define the GAM’s ridge softmax fit
+
+```{r model-linear}
+#| eval: !expr params$run_vote_models
+
+# Fit the ridge softmax used by the GAM.
+fit_linear <- function(train, features, lambda = 0.03) {
+  # Find predictors that need missing-value flags or can be standardized.
+  predictors <- train |> select(all_of(features))
+  missing_cols <- names(predictors)[vapply(predictors, anyNA, logical(1))]
+  spread <- vapply(predictors, sd, numeric(1), na.rm = TRUE)
+  varying_cols <- names(spread)[is.finite(spread) & spread > 0]
+  constant_cols <- setdiff(features, varying_cols)
+
+  # Learn preprocessing from this training fold. Flag missing values before
+  # scaling, then fill missing standardized values with the training mean (0).
+  rec <- recipe(~ ., data = predictors) |>
+    step_mutate(
+      across(all_of(missing_cols), \(x) as.numeric(is.na(x)),
+             .names = "{.col}_missing")
+    ) |>
+    step_normalize(all_of(varying_cols)) |>
+    step_mutate(
+      across(all_of(constant_cols), \(x) 0),
+      across(all_of(features), \(x) coalesce(x, 0))
+    ) |>
+    prep()
+
+  # Build the model matrix and extract the observed vote shares and group IDs.
+  X <- bake(rec, new_data = predictors, composition = "matrix")
+  y <- train$share
+  groups <- train$group_id
+  n_groups <- n_distinct(groups)
+
+  # Convert raw player scores to predicted shares within each season-week.
+  probabilities <- function(beta) {
+    group_softmax(drop(X %*% beta), groups)
+  }
+
+  # Minimize vote-share cross-entropy with a ridge penalty.
+  loss <- function(beta) {
+    -sum(y * log(pmax(probabilities(beta), 1e-12))) / n_groups +
+      lambda * sum(beta^2)
+  }
+
+  gradient <- function(beta) {
+    drop(crossprod(X, probabilities(beta) - y)) / n_groups +
+      2 * lambda * beta
+  }
+
+  opt <- optim(
+    par = rep(0, ncol(X)),
+    fn = loss,
+    gr = gradient,
+    method = "L-BFGS-B",
+    control = list(maxit = 2000)
+  )
+
+  if (opt$convergence != 0) {
+    warning("Ridge softmax did not converge. Code ", opt$convergence)
+  }
+
+  # Save preprocessing and coefficients for scoring new player-weeks.
+  structure(
+    list(beta = setNames(opt$par, colnames(X)), rec = rec, lambda = lambda),
+    class = "heisman_linear"
+  )
+}
+
+# Apply the training recipe and return raw scores for group_softmax().
+predict_linear_scores <- function(fit, newdata) {
+  X <- bake(fit$rec, new_data = newdata, composition = "matrix")
+  drop(X %*% fit$beta)
+}
+```
+
+### Fit the position-aware Generalized Additive Model
+
+```{r model-gam}
+#| eval: !expr params$run_vote_models
+
+set.seed(2026)
+
+# Define the predictors shared by the GAM and the hierarchical model.
+production_features <- c(
+  "z_std_scrimmage_yds", "z_std_total_td",
+  receiving_z_features, team_share_features
+)
+
+context_features <- c(
+  "team_ap_rank_f", "std_best_game_pct_top25", "std_avg_game_pct",
+  "is_qb", "is_rb", "is_wr"
+)
+
+structured_features <- c(production_features, context_features)
+position_levels <- model_positions
+
+fit_position_gam <- function(train, test, extra_features,
+                             use_ap_rank = TRUE, linear_receiving = FALSE) {
+  inputs <- if (use_ap_rank) structured_features else setdiff(structured_features, "team_ap_rank_f")
+  # Smooth production and AP rank where the training fold has enough variation.
+  candidates <- intersect(c(production_features, "team_ap_rank_f"), inputs)
+  if (linear_receiving) candidates <- setdiff(candidates, receiving_z_features)
+  observed <- lapply(train[candidates], \(x) x[is.finite(x)])
+  smooth_terms <- names(observed)[lengths(lapply(observed, unique)) >= 5L]
+
+  # Treat nonfinite spline inputs as missing. Keep the other predictors as-is.
+  clean_inputs <- function(data) {
+    data |>
+      select(all_of(inputs)) |>
+      mutate(across(all_of(smooth_terms), \(x) replace(x, !is.finite(x), NA_real_)))
+  }
+
+  # Temporarily impute missing spline inputs so the basis can be evaluated.
+  train_inputs <- clean_inputs(train)
+  spline_recipe <- recipe(~ ., data = train_inputs)
+
+  if (length(smooth_terms) > 0) {
+    spline_recipe <- spline_recipe |>
+      step_impute_median(all_of(smooth_terms))
+  }
+
+  # Use the training tertiles as interior knots and the range as the boundaries.
+  for (feature in smooth_terms) {
+    x <- observed[[feature]]
+    limits <- range(x)
+    knots <- unique(as.numeric(quantile(x, c(1 / 3, 2 / 3))))
+    knots <- knots[knots > limits[1] & knots < limits[2]]
+
+    spline_recipe <- spline_recipe |>
+      step_ns(
+        all_of(!!feature),
+        options = list(knots = knots, Boundary.knots = limits)
+      )
+  }
+
+  spline_recipe <- prep(spline_recipe)
+
+  # Apply the same spline recipe to training and forecast rows.
+  make_design <- function(data) {
+    expanded <- bake(spline_recipe, new_data = clean_inputs(data))
+
+    for (feature in smooth_terms) {
+      cols <- names(expanded)[startsWith(names(expanded), paste0(feature, "_ns_"))]
+      basis <- expanded[cols]
+
+      # Restore missing values so fit_linear() can handle them consistently.
+      basis[!is.finite(data[[feature]]), ] <- NA_real_
+      names(basis) <- paste0("smooth_", feature, "_", seq_along(cols))
+      data <- bind_cols(data, basis)
+
+      # Add position-specific curves for production. AP rank uses a shared curve.
+      if (feature %in% production_features) {
+        for (position in position_levels) {
+          position_basis <- basis
+          position_basis[!(data$pos_group %in% position), ] <- 0
+          names(position_basis) <- paste0(names(basis), "_", position)
+          data <- bind_cols(data, position_basis)
+        }
+      }
+    }
+
+    # Keep position-specific slopes when testing linear receiving effects.
+    if (linear_receiving) {
+      for (position in position_levels) {
+        slopes <- data |>
+          transmute(across(all_of(receiving_z_features),
+                           \(x) if_else(data$pos_group == position, x, 0),
+                           .names = paste0("smooth_{.col}_linear_", position)))
+        data <- bind_cols(data, slopes)
+      }
+    }
+
+    data
+  }
+
+  # Fit the ridge softmax using the linear terms, spline terms, and optional odds.
+  train_design <- make_design(train)
+  features <- c(
+    setdiff(inputs, smooth_terms),
+    extra_features,
+    grep("^smooth_", names(train_design), value = TRUE)
+  )
+  fit <- fit_linear(train_design, features)
+
+  # Score new player-weeks and convert the scores to weekly vote shares.
+  scores <- predict_linear_scores(fit, make_design(test))
+  group_softmax(scores, test$group_id)
+}
+```
+
+### Fit the Bayesian Hierarchical softmax model
+
+```{r model-bayesian}
+#| eval: !expr params$run_vote_models
+
+# Fit shared effects and position-specific adjustments to weekly vote shares.
+fit_hierarchical_softmax <- function(train, test, extra_features, draws = 80L,
+                                     use_ap_rank = TRUE) {
+  features <- c(structured_features, extra_features)
+  if (!use_ap_rank) features <- setdiff(features, "team_ap_rank_f")
+  position_terms <- intersect(c(production_features, "team_ap_rank_f"), features)
+  predictors <- train |> select(all_of(features))
+
+  # Learn missing-value flags and scaling from the training fold.
+  missing_cols <- names(predictors)[vapply(predictors, anyNA, logical(1))]
+  spread <- vapply(predictors, sd, numeric(1), na.rm = TRUE)
+  varying_cols <- names(spread)[is.finite(spread) & spread > 0]
+  constant_cols <- setdiff(features, varying_cols)
+
+  rec <- recipe(~ ., data = predictors) |>
+    step_mutate(
+      across(all_of(missing_cols), \(x) as.numeric(is.na(x)),
+             .names = "{.col}_missing")
+    ) |>
+    step_normalize(all_of(varying_cols), na_rm = TRUE) |>
+    step_mutate(
+      across(all_of(constant_cols), \(x) 0),
+      across(all_of(features), \(x) coalesce(x, 0))
+    ) |>
+    prep()
+
+  # Give every player the shared predictors and activate only their position's
+  # adjustment columns. Odds, when supplied, enter as a shared effect.
+  design <- function(data) {
+    shared <- bake(rec, new_data = data, composition = "matrix")
+    position_inputs <- shared[, position_terms, drop = FALSE]
+
+    adjustments <- lapply(position_levels, \(position) {
+      position_inputs * (data$pos_group %in% position)
+    })
+
+    cbind(shared, do.call(cbind, adjustments))
+  }
+
+  X <- design(train)
+  groups <- train$group_id
+  y <- train$share
+
+  # Use a tighter prior for position adjustments to shrink them toward zero.
+  n_adjustments <- length(position_levels) * length(position_terms)
+  prior_sd <- c(rep(1, ncol(X) - n_adjustments), rep(0.35, n_adjustments))
+  precision <- 1 / prior_sd^2
+
+  # Give each season the same total weight across its weekly snapshots.
+  weeks <- train |> distinct(season, week) |> count(season)
+  weight <- 1 / weeks$n[match(train$season, weeks$season)]
+
+  # Find the most probable coefficients under the likelihood and priors.
+  predict_shares <- function(beta) group_softmax(drop(X %*% beta), groups)
+
+  objective <- function(beta) {
+    p <- predict_shares(beta)
+    -sum(weight * y * log(pmax(p, 1e-12))) + sum(precision * beta^2) / 2
+  }
+
+  gradient <- function(beta) {
+    drop(crossprod(X, weight * (predict_shares(beta) - y))) + precision * beta
+  }
+
+  mode <- optim(rep(0, ncol(X)), objective, gradient, method = "BFGS")
+
+  if (mode$convergence != 0) {
+    stop("Hierarchical softmax posterior mode did not converge.")
+  }
+
+  # Use the curvature at the posterior mode to approximate coefficient uncertainty.
+  p <- predict_shares(mode$par)
+  group_means <- rowsum(X * p * sqrt(weight), groups)
+  hessian <- crossprod(X * sqrt(p * weight)) -
+    crossprod(group_means) + diag(precision)
+
+  noise <- matrix(rnorm(ncol(X) * draws), nrow = ncol(X))
+  beta_draws <- mode$par + backsolve(chol(hessian), noise)
+
+  # Convert each posterior draw to weekly vote shares, then average the shares.
+  scores <- design(test) %*% beta_draws
+  shares <- vapply(seq_len(draws), \(j) {
+    group_softmax(scores[, j], test$group_id)
+  }, numeric(nrow(test)))
+
+  rowMeans(matrix(shares, nrow = nrow(test)))
+}
+```
+
+### Fit XGBoost Model
+
+```{r model-xgb-rank}
+#| eval: !expr params$run_vote_models
+
+fit_calibrated_ranker <- function(train, test, extra_features, use_ap_rank = TRUE) {
+  # Use the stats predictors and include odds when supplied.
+  features <- c(stats_only_features, extra_features)
+  if (!use_ap_rank) features <- setdiff(features, "team_ap_rank_f")
+  predictors <- function(data) {
+    data |> select(all_of(features)) |> as.matrix()
+  }
+
+  # Train XGBoost to rank players against others in the same season-week.
+  fit_ranker <- function(data) {
+    data <- arrange(data, group_id)
+    dtrain <- xgboost::xgb.DMatrix(
+      predictors(data),
+      label = findInterval(data$share, c(0.001, 0.025, 0.10, 0.25)),
+      group = rle(data$group_id)$lengths,
+      nthread = 1L
+    )
+
+    xgboost::xgb.train(
+      params = list(
+        objective = "rank:ndcg", eval_metric = "ndcg@4",
+        max_depth = 3L, eta = 0.05, nthread = 1L, seed = 2026L
+      ),
+      data = dtrain,
+      nrounds = 100L,
+      verbose = 0L
+    )
+  }
+
+  # Fit the forecast model on all training seasons.
+  fit <- fit_ranker(train)
+
+  # Calibrate on the newest training season using a fit from earlier seasons.
+  # With only one training season, calibrate on its fitted scores.
+  calibration <- train
+  calibration_fit <- fit
+
+  if (n_distinct(train$season) > 1L) {
+    last_season <- max(train$season)
+    calibration <- filter(train, season == last_season)
+    calibration_fit <- fit_ranker(filter(train, season < last_season))
+  }
+
+  # Choose how spread out the predicted shares should be.
+  scores <- predict(calibration_fit, predictors(calibration))
+
+  loss <- function(log_temperature) {
+    shares <- group_softmax(scores / exp(log_temperature), calibration$group_id)
+    -sum(calibration$share * log(pmax(shares, 1e-12)))
+  }
+
+  temperature <- exp(optimize(loss, log(c(0.05, 20)))$minimum)
+
+  # Return one predicted vote share per test row in its original order.
+  test_scores <- predict(fit, predictors(test))
+  group_softmax(test_scores / temperature, test$group_id)
+}
+```
+
+### Define forecast columns
+
+```{r forecast-columns}
+# Run each model with stats only and again with log odds added.
+model_names <- c("gam", "xgb_rank", "bayes", "ensemble")
+feature_sets <- list(stats = character(), odds = "log_odds_novig")
+
+# Identify each player-week when joining forecasts.
+forecast_keys <- c("season", "week", "athlete_id")
+
+# Create all eight vote-share column names, with stats forecasts first.
+app_share_columns <- as.vector(
+  outer(paste0("pred_share_", model_names), names(feature_sets), paste, sep = "_")
+)
+
+# Use the same model and input labels in the tables and plots.
+forecast_labels <- tibble(
+  forecast = app_share_columns,
+  model = rep(c("GAM", "XGBoost ranker", "Bayesian softmax", "GAM + XGBoost"), 2),
+  inputs = rep(c("Stats only", "Stats + odds"), each = length(model_names))
+)
+```
+
+### Score and summarize weekly forecasts
+
+```{r model-metrics}
+#| eval: !expr params$run_vote_models
+
+# Score one model separately for each season-week.
+score_groups <- function(df, pred_col) {
+  df |>
+    mutate(p = .data[[pred_col]]) |>
+    summarise(
+      # Measure how much predicted share went to the players who received votes.
+      xent = -sum(share * log(pmax(p, 1e-12))),
+
+      # Check whether the predicted leader was the actual leader in the pool.
+      winner_hit = athlete_id[which.max(p)] == athlete_id[which.max(share)],
+
+      # Find the fraction of actual top-four vote-getters in the predicted top four.
+      top4_recall = {
+        actual <- head(athlete_id[order(share, decreasing = TRUE)], min(4, sum(share > 0)))
+        predicted <- head(athlete_id[order(p, decreasing = TRUE)], 4)
+        if (length(actual) > 0) length(intersect(actual, predicted)) / length(actual) else NA_real_
+      },
+
+      # Average absolute vote-share error among players who received votes.
+      mae_votegetters = mean(abs(p - share)[share > 0]),
+      forecast = pred_col,
+      .by = c(season, week)
+    )
+}
+
+# Average the weekly scores by model, optionally split into three week bands.
+summarise_scores <- function(group_scores, by_week_band = FALSE) {
+  if (by_week_band) {
+    group_scores <- group_scores |>
+      mutate(week_band = cut(
+        week, breaks = c(0, 4, 9, Inf),
+        labels = c("wk 1-4", "wk 5-9", "wk 10+")
+      ))
+  }
+
+  group_scores |>
+    summarise(
+      xent = mean(xent),
+      winner_hit = mean(winner_hit),
+      top4_recall = mean(top4_recall, na.rm = TRUE),
+      mae_votegetters = mean(mae_votegetters, na.rm = TRUE),
+      n_groups = n(),
+      .by = c(forecast, any_of("week_band"))
+    ) |>
+    arrange(across(any_of("week_band")), xent)
+}
+
+# Score all eight forecasts once per season-week.
+score_models <- function(data) {
+  app_share_columns |>
+    map(\(column) score_groups(data, column)) |>
+    list_rbind()
+}
+
+# Summarize and format the comparison table.
+comparison_table <- function(scores, title, subtitle, by_week_band = FALSE) {
+  scores |>
+    summarise_scores(by_week_band = by_week_band) |>
+    left_join(forecast_labels, by = "forecast") |>
+    select(any_of("week_band"), model, inputs, everything(), -forecast) |>
+    gt::gt(groupname_col = if (by_week_band) "week_band" else NULL) |>
+    gt::tab_header(title = title, subtitle = subtitle) |>
+    gt::cols_label(
+      model = "Model", inputs = "Inputs", xent = "Cross-entropy ↓",
+      winner_hit = "Winner accuracy ↑", top4_recall = "Top-four recall ↑",
+      mae_votegetters = "Vote-getter MAE ↓", n_groups = "Season-weeks"
+    ) |>
+    gt::fmt_number(columns = xent, decimals = 3) |>
+    gt::fmt_percent(columns = c(winner_hit, top4_recall, mae_votegetters), decimals = 1) |>
+    gt::fmt_integer(columns = n_groups)
+}
+```
+
+### Fit models across held-out seasons
+
+```{r fit-and-evaluate}
+#| eval: !expr params$run_vote_models
+
+# Fit one set of four forecasts using the requested predictors.
+predict_model_set <- function(train, test, extra_features, use_ap_rank, linear_receiving) {
+  gam <- fit_position_gam(train, test, extra_features, use_ap_rank, linear_receiving)
+  xgb_rank <- fit_calibrated_ranker(train, test, extra_features, use_ap_rank)
+
+  tibble(
+    gam = gam,
+    xgb_rank = xgb_rank,
+    bayes = fit_hierarchical_softmax(train, test, extra_features, use_ap_rank = use_ap_rank),
+    ensemble = (gam + xgb_rank) / 2
+  )
+}
+
+predict_models <- function(train, test) {
+  # Apply the sensitivity settings to stats-only models. Odds models keep AP rank.
+  forecasts <- list(
+    predict_model_set(train, test, feature_sets$stats,
+                      params$stats_use_ap_rank, params$stats_linear_receiving),
+    predict_model_set(train, test, feature_sets$odds, TRUE, FALSE)
+  )
+
+  # Name the eight forecast columns and attach the player-week identifiers.
+  shares <- list_cbind(unname(forecasts), name_repair = "minimal") |>
+    set_names(app_share_columns)
+
+  bind_cols(select(test, all_of(forecast_keys)), shares)
+}
+
+# Train on the analysis seasons and predict the held-out season in each fold.
+set.seed(params$seed)
+oof_preds <- cv_folds |>
+  map(\(split) predict_models(rsample::analysis(split), rsample::assessment(split))) |>
+  list_rbind()
+
+# Match forecasts to observed vote shares and check that every row is covered.
+evaluation <- df |>
+  select(all_of(forecast_keys), share) |>
+  inner_join(oof_preds, by = forecast_keys, relationship = "one-to-one")
+
+stopifnot(nrow(evaluation) == nrow(df))
+```
+
+## Save modeling results
+
+## Export vote projections
+
+```{r model-export}
+#| eval: !expr params$run_vote_models
+
+# Fit on all historical training rows to forecast the current season.
+current_preds <- if (nrow(current_games) > 0) {
+  predict_models(df, make_group_id(current_games))
+}
+
+# Use the median historical season total to convert vote shares to points.
+points_scale <- df |>
+  distinct(season, season_total_points) |>
+  pull(season_total_points) |>
+  median()
+
+# Combine held-out and current-season forecasts, then add player details,
+# projected points, and ranks within each season-week.
+projections <- bind_rows(oof_preds, current_preds) |>
+  left_join(
+    select(model_games, all_of(forecast_keys), athlete_name, team, pos_group),
+    by = forecast_keys,
+    relationship = "one-to-one"
+  ) |>
+  mutate(
+    across(all_of(app_share_columns), \(share) share * points_scale,
+           .names = "{sub('pred_share_', 'pred_points_', .col)}"),
+    across(all_of(app_share_columns), \(share) min_rank(desc(share)),
+           .names = "{sub('pred_share_', 'pred_rank_', .col)}"),
+    .by = c(season, week)
+  ) |>
+  arrange(season, week, pred_rank_ensemble_stats, athlete_id)
+
+# Check that player-weeks are unique and each forecast sums to one per week.
+share_totals <- projections |>
+  summarise(across(all_of(app_share_columns), sum), .by = c(season, week))
+
+stopifnot(
+  !anyDuplicated(projections[forecast_keys]),
+  all(abs(as.matrix(share_totals[app_share_columns]) - 1) < 1e-8)
+)
+
+# Save the projections for the app data pipeline.
+write_parquet(projections, path(OUT_DIR, "heisman_vote_projections.parquet"))
+```
+
+## Save inputs for the Shiny app
+
+```{r save-dashboard-inputs}
+# Collect the data and column names that heisman_app_data.qmd expects.
+dashboard_inputs <- list(
+  player_games = model_df,
+  team_info = collected$team_info,
+  completed_regular_games = collected$completed_regular_games,
+  final_odds = final_odds,
+  box_cols = collected$box_cols,
+  pct_stats = pct_stats,
+  share_columns = app_share_columns,
+  has_forecasts = isTRUE(params$run_vote_models)
+)
+
+# Write to a temporary file before replacing the app's input snapshot.
+output_file <- path(OUT_DIR, "heisman_dashboard_inputs.rds")
+staged <- tempfile(tmpdir = OUT_DIR)
+
+tryCatch({
+  saveRDS(dashboard_inputs, staged)
+  file_move(staged, output_file)
+}, finally = {
+  # Remove the temporary file if the save or move fails.
+  unlink(staged)
+})
+```
+
+## Compare model performance
+
+### Compare models on held-out seasons
+
+```{r test-comparison}
+#| eval: !expr params$run_vote_models
+
+# Compare held-out predictions across early, middle, and late weeks.
+test_scores <- score_models(evaluation)
+
+comparison_table(
+  test_scores, "Test set model comparison",
+  "Each season was predicted by models trained on the other seasons.",
+  by_week_band = TRUE
+)
+```
+
+### Track model performance by week
+
+```{r weekly-comparison}
+#| eval: !expr params$run_vote_models
+#| fig-height: 7
+
+# Average each week's scores across the held-out seasons with data for that week.
+test_scores |>
+  summarise(
+    `Winner accuracy` = mean(winner_hit),
+    `Top-four recall` = mean(top4_recall, na.rm = TRUE),
+    .by = c(week, forecast)
+  ) |>
+  left_join(forecast_labels, by = "forecast") |>
+  pivot_longer(c(`Winner accuracy`, `Top-four recall`),
+               names_to = "metric", values_to = "value") |>
+  ggplot(aes(week, value, color = model)) +
+  geom_line() +
+  geom_point(size = 1.4) +
+  facet_grid(metric ~ inputs) +
+  scale_y_continuous(labels = scales::label_percent(), limits = c(0, 1)) +
+  scale_color_brewer(palette = "Dark2") +
+  labs(title = "Held-out model performance by week",
+       subtitle = "Final vote results are compared within each week's candidate pool.",
+       x = "Week", y = NULL, color = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+### Compare models on the training data
+
+```{r training-comparison}
+#| eval: !expr params$run_vote_models
+
+# Score each model on the same historical rows used to fit it.
+set.seed(params$seed)
+training_evaluation <- df |>
+  select(all_of(forecast_keys), share) |>
+  inner_join(predict_models(df, df), by = forecast_keys, relationship = "one-to-one")
+
+comparison_table(
+  score_models(training_evaluation), "Training set model comparison",
+  "In-sample fit on all historical training seasons."
+)
+```
+
+## Show the projected Heisman voting finish
+
+```{r projected-finish}
+#| eval: !expr params$run_vote_models
+
+# Use the latest forecast week in the current season.
+latest_projections <- projections |>
+  filter(season == current_season) |>
+  slice_max(week, n = 1, with_ties = TRUE)
+
+if (nrow(latest_projections) > 0) {
+  # Show the top five for each model and input set, with shares and scaled points.
+  latest_projections |>
+    select(athlete_name, team, all_of(app_share_columns)) |>
+    pivot_longer(all_of(app_share_columns), names_to = "forecast", values_to = "share") |>
+    left_join(forecast_labels, by = "forecast") |>
+    arrange(match(forecast, app_share_columns), desc(share), athlete_name, team) |>
+    slice_head(n = 5, by = forecast) |>
+    mutate(
+      finish = min_rank(desc(share)),
+      points = share * points_scale,
+      model = paste(model, inputs, sep = " · "),
+      .by = forecast
+    ) |>
+    select(model, finish, athlete_name, team, share, points) |>
+    gt::gt(groupname_col = "model") |>
+    gt::tab_header(
+      title = "Projected Heisman voting finish",
+      subtitle = paste(current_season, "· Week", unique(latest_projections$week))
+    ) |>
+    gt::cols_label(finish = "Rank", athlete_name = "Player", team = "Team",
+                   share = "Projected share", points = "Projected points") |>
+    gt::fmt_percent(columns = share, decimals = 1) |>
+    gt::fmt_number(columns = points, decimals = 0) |>
+    gt::tab_source_note("Projected points use the median historical total for matched offensive players.")
+} else {
+  message("No projections are available for the current season.")
+}
+```
+
+## Check how AP rank and receiving effects affect forecasts
+
+```{r rank-sensitivity}
+#| eval: !expr params$run_vote_models && params$compare_rank_inputs
+
+# Reuse the same held-out seasons to isolate each change to the stats-only models.
+sensitivity_scores <- function(train, test, fold_seed) {
+  test <- arrange(test, season, week, athlete_id)
+  set.seed(fold_seed)
+  with_rank <- predict_model_set(train, test, character(), TRUE, FALSE)
+
+  set.seed(fold_seed)
+  without_rank <- predict_model_set(train, test, character(), FALSE, FALSE)
+
+  linear_gam <- fit_position_gam(train, test, character(), linear_receiving = TRUE)
+  linear_receiving <- mutate(with_rank, gam = linear_gam,
+                             ensemble = (gam + xgb_rank) / 2)
+  linear_no_rank <- fit_position_gam(train, test, character(),
+                                     use_ap_rank = FALSE, linear_receiving = TRUE)
+  without_rank_linear <- mutate(without_rank, gam = linear_no_rank,
+                                 ensemble = (gam + xgb_rank) / 2)
+
+  # Find actual top-four WRs in each week's candidate pool.
+  test <- test |>
+    mutate(wr_finalist = pos_group == "WR" & share > 0 &
+             row_number(desc(share)) <= 4, .by = group_id)
+
+  list("With AP rank" = with_rank, "Without AP rank" = without_rank,
+       "AP rank + linear receiving in GAM" = linear_receiving,
+       "No AP rank + linear receiving in GAM" = without_rank_linear) |>
+    imap(\(pred, setting) {
+      bind_cols(test, pred) |>
+        pivot_longer(all_of(model_names), names_to = "model", values_to = "prediction") |>
+        summarise(
+          xent = -sum(share * log(pmax(prediction, 1e-12))),
+          winner_hit = which.max(prediction) == which.max(share),
+          top4_recall = sum(share > 0 & row_number(desc(share)) <= 4 &
+                              row_number(desc(prediction)) <= 4) / min(4, sum(share > 0)),
+          wr_hits = sum(wr_finalist & row_number(desc(prediction)) <= 4),
+          wr_finalists = sum(wr_finalist),
+          .by = c(model, group_id)
+        ) |>
+        mutate(setting = setting)
+    }) |>
+    list_rbind()
+}
+
+# Average held-out metrics and count how often actual WR finalists were recovered.
+rank_sensitivity <- seq_along(cv_folds) |>
+  map(\(i) {
+    split <- cv_folds[[i]]
+    test <- rsample::assessment(split)
+    sensitivity_scores(rsample::analysis(split), test, params$seed + i)
+  }) |>
+  list_rbind() |>
+  summarise(
+    xent = mean(xent),
+    winner_hit = mean(winner_hit),
+    top4_recall = mean(top4_recall),
+    wr_recall = sum(wr_hits) / na_if(sum(wr_finalists), 0L),
+    wr_finalists = sum(wr_finalists),
+    .by = c(setting, model)
+  )
+
+rank_sensitivity |>
+  left_join(
+    tibble(model = model_names, label = head(forecast_labels$model, length(model_names))),
+    by = "model"
+  ) |>
+  select(setting, model = label, xent, winner_hit, top4_recall, wr_recall, wr_finalists) |>
+  gt::gt(groupname_col = "setting") |>
+  gt::tab_header(
+    title = "Stats-only predictor sensitivity on held-out seasons",
+    subtitle = "AP rank refers to the player's team. Ranked-opponent features stay in the models."
+  ) |>
+  gt::cols_label(model = "Model", xent = "Cross-entropy ↓",
+                 winner_hit = "Winner accuracy ↑", top4_recall = "Top-four recall ↑",
+                 wr_recall = "WR finalist recall ↑", wr_finalists = "WR finalist slots") |>
+  gt::fmt_number(columns = xent, decimals = 3) |>
+  gt::fmt_percent(columns = c(winner_hit, top4_recall, wr_recall), decimals = 1)
+```

@@ -1,0 +1,565 @@
+---
+title: "Heisman Watch Data Collection"
+author: "Brady Heinig"
+format:
+  html:
+    toc: true
+    code-fold: true
+execute:
+  message: false
+  warning: true
+params:
+  start_year: 2014
+  end_year: 2026
+  refresh_current_season: false
+  voting_file: "heisman_voting_results.xlsx"
+  odds_file: "heisman_odds_long_new.csv"
+  scrape_odds: false
+  refresh_odds: false
+  odds_years: [2014, 2026]
+  sleep_seconds: 0.3
+  out_dir: "data"
+  seed: 2026
+---
+
+## Setup
+
+```{r setup}
+# Read paths and options from the YAML header and check dependencies.
+# Set CFBD_API_KEY in ~/.Renviron. Disable refresh_current_season to reuse cached CFBD data.
+# Set scrape_odds: false to reuse odds_file, or true to pull the requested odds_years.
+# Run this notebook first to refresh the inputs for heisman_watch.qmd.
+pkgs <- c("cfbfastR", "dplyr", "tidyr", "purrr", "stringr", "readr", "tibble", "glue", "lubridate",
+          "fs", "janitor", "httr2", "rvest", "xml2", "readxl", "knitr")
+missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) {
+  stop("Install first: install.packages(c(", paste0('"', missing, '"', collapse = ", "), "))",
+       call. = FALSE)
+}
+
+library(cfbfastR); library(dplyr); library(tidyr); library(purrr); library(stringr)
+library(readr); library(tibble); library(glue); library(lubridate); library(fs)
+library(httr2); library(rvest); library(xml2); library(readxl); library(knitr)
+
+options(dplyr.summarise.inform = FALSE)
+set.seed(params$seed)
+
+SEASONS        <- params$start_year:params$end_year
+CURRENT_SEASON <- params$end_year
+ODDS_YEARS     <- seq(params$odds_years[[1]], params$odds_years[[2]])
+SLEEP_WEB      <- 2
+
+OUT_DIR   <- path_expand(params$out_dir)
+RAW_DIR   <- path(OUT_DIR, "raw")     # CFBD responses
+CACHE_DIR <- path(OUT_DIR, "cache")   # covers.com HTML
+dir_create(c(RAW_DIR, CACHE_DIR))
+
+has_elo_preseason <- "preseason" %in% names(formals(cfbd_ratings_elo))
+stopifnot(params$start_year <= params$end_year)
+if (!params$scrape_odds && !file_exists(path_expand(params$odds_file))) {
+  stop("Odds CSV missing: ", params$odds_file,
+       ". Set odds_file to your copy or enable scrape_odds.", call. = FALSE)
+}
+```
+
+## Pull football data
+
+```{r cfbd-cache}
+# Cache successful CFBD requests and reuse the previous response if a refresh fails.
+fetch_cached <- function(endpoint, key, season, fn, ...) {
+  file    <- path(RAW_DIR, endpoint, glue("{key}.rds"))
+  refresh <- isTRUE(params$refresh_current_season) && season == CURRENT_SEASON
+  if (file_exists(file) && !refresh) return(readRDS(file))
+
+  out <- tryCatch(fn(...), error = \(e) {
+    warning(glue("{endpoint} [{key}]: {conditionMessage(e)}"), call. = FALSE); NULL
+  })
+  Sys.sleep(params$sleep_seconds)
+
+  if (!is.data.frame(out) || !nrow(out)) {
+    if (file_exists(file)) return(readRDS(file))
+    return(tibble())
+  }
+  out <- as_tibble(out)
+  dir_create(path_dir(file))
+  saveRDS(out, file)
+  out
+}
+
+# Loop an endpoint over a season/season_type/week grid, tagging each result
+pull_weekly <- function(endpoint, fn, grid) {
+  if (!nrow(grid)) return(tibble())
+  pmap(grid, \(season, season_type, week) {
+    fetch_cached(endpoint, glue("{season}_{season_type}_{week}"), season, fn,
+                 year = season, week = week, season_type = season_type) |>
+      mutate(season = !!season, week = !!week, season_type = !!season_type)
+  }, .progress = endpoint) |>
+    list_rbind() %||% tibble()
+}
+
+to_utc <- function(x) {
+  if (is.null(x)) return(as_datetime(NA))
+  if (inherits(x, "POSIXt")) return(with_tz(x, "UTC"))
+  ymd_hms(x, quiet = TRUE, tz = "UTC")
+}
+```
+
+```{r calendar-games}
+# Read the CFBD calendar and make one schedule row per game and team.
+calendar <- map(SEASONS, \(y) fetch_cached("calendar", y, y, cfbd_calendar, year = y) |>
+                  mutate(season = !!y)) |>
+  list_rbind()
+if (!all(SEASONS %in% calendar$season)) stop("CFBD calendars missing for one or more seasons.")
+start_col <- intersect(c("first_game_start", "start_date", "start"), names(calendar))[1]
+
+week_grid <- calendar |>
+  mutate(week_start = to_utc(.data[[start_col]])) |>
+  filter(season_type %in% c("regular", "postseason"), week_start <= now(tzone = "UTC")) |>
+  distinct(season, season_type, week) |>
+  arrange(season, season_type, week)
+reg_grid <- filter(week_grid, season_type == "regular")
+
+games <- map(SEASONS, \(y) fetch_cached("games", y, y, cfbd_game_info,
+                                        year = y, season_type = "both", division = "fbs")) |>
+  list_rbind() |>
+  mutate(game_id = as.integer(game_id)) |>
+  select(-where(is.list))
+if (!all(SEASONS %in% games$season)) stop("CFBD schedules missing for one or more seasons.")
+
+game_cols <- c("game_id", "season", "week", "season_type", "start_date",
+               "start_time_tbd", "completed", "neutral_site", "conference_game")
+
+as_side <- function(us, them) {
+  games |>
+    select(any_of(game_cols), starts_with(paste0(us, "_")), starts_with(paste0(them, "_"))) |>
+    rename_with(\(x) sub(paste0("^", us, "_"), "team_", x)) |>
+    rename_with(\(x) sub(paste0("^", them, "_"), "opp_", x)) |>
+    mutate(home_away = us)
+}
+
+team_games <- bind_rows(as_side("home", "away"), as_side("away", "home")) |>
+  rename(team = team_team, opponent = opp_team) |>
+  distinct(game_id, team, .keep_all = TRUE)
+if (!"completed" %in% names(team_games)) team_games$completed <- NA
+```
+
+```{r player-stats}
+# Pull completed regular-season box scores and join weekly PPA.
+normalize_box <- function(df) {
+  if (is.null(df) || !nrow(df)) return(NULL)
+  df <- janitor::clean_names(df)
+
+  if (!"athlete_id" %in% names(df) && "player_id" %in% names(df)) {
+    df <- rename(df, athlete_id = player_id)
+  }
+
+  # Long shape -> pivot to one row per player-game.
+  if (all(c("category", "stat_type", "stat") %in% names(df))) {
+    id_cols <- intersect(
+      c("game_id", "team", "conference", "home_away", "points",
+        "athlete_id", "name", "player", "athlete_name"),
+      names(df)
+    )
+    df <- df |>
+      mutate(
+        col = paste0(
+          tolower(.data$category), "_",
+          tolower(gsub("[^A-Za-z0-9]+", "_", .data$stat_type))
+        )
+      ) |>
+      select(all_of(id_cols), col, stat) |>
+      distinct(across(all_of(id_cols)), col, .keep_all = TRUE) |>
+      pivot_wider(names_from = col, values_from = stat)
+  }
+
+  # The API has used "player", "athlete_name", and "name" for the player's
+  # name column across versions - normalize whichever shows up to "name".
+  if (!"name" %in% names(df)) {
+    name_col <- intersect(c("athlete_name", "player"), names(df))
+    if (length(name_col)) df <- rename(df, name = all_of(name_col[1]))
+  }
+  df
+}
+
+
+box_cols <- c("passing_completions", "passing_attempts", "passing_yds", "passing_td", "passing_int",
+              "rushing_car", "rushing_yds", "rushing_td", "receiving_rec", "receiving_yds",
+              "receiving_td", "defensive_tot", "defensive_tfl", "defensive_sacks",
+              "interceptions_int", "defensive_td", "kick_returns_td", "punt_returns_td", "fumbles_lost")
+
+normalize_box_stats <- function(box) {
+  # Combined completion/attempt strings appear in some historical cache files.
+  combined <- intersect(c("passing_c_att", "passing_completions_attempts"), names(box))
+  if (length(combined)) {
+    ca <- str_match(box[[combined[1]]], "^\\s*(\\d+)\\s*/\\s*(\\d+)")
+    if (!"passing_completions" %in% names(box)) box$passing_completions <- ca[, 2]
+    if (!"passing_attempts" %in% names(box)) box$passing_attempts <- ca[, 3]
+    box$passing_completions <- coalesce(as.character(box$passing_completions), ca[, 2])
+    box$passing_attempts <- coalesce(as.character(box$passing_attempts), ca[, 3])
+  }
+  for (column in setdiff(c(box_cols, "interceptions_td"), names(box))) {
+    box[[column]] <- rep(NA_real_, nrow(box))
+  }
+  box
+}
+
+# Skip future and empty weeks so CFBD receives only completed regular-season requests.
+completed_regular_games <- team_games |>
+  filter(season_type == "regular",
+         coalesce(as.logical(completed), !is.na(team_points) & !is.na(opp_points)))
+completed_weeks <- distinct(completed_regular_games, season, week)
+box_grid <- mutate(completed_weeks, season_type = "regular") |>
+  select(season, season_type, week) |>
+  arrange(season, week)
+
+box <- pull_weekly("game_player_stats", cfbd_game_player_stats, box_grid)
+if (is.null(box) || !nrow(box)) {
+  stop("CFBD returned no player stats for completed regular-season weeks. Check the API response and cache.")
+}
+box <- box |>
+  normalize_box() |>
+  rename(athlete_name = name) |>
+  normalize_box_stats() |>
+  mutate(game_id = as.integer(game_id), athlete_id = as.character(athlete_id)) |>
+  filter(!is.na(athlete_id),
+         suppressWarnings(as.numeric(athlete_id)) > 0,                 # team-total pseudo rows
+         !str_detect(coalesce(athlete_name, ""), "^\\s*Team\\s*$")) |>
+  select(-any_of(c("season", "week", "season_type", "conference", "home_away", "team_points")))
+
+box_weeks <- semi_join(team_games, box, by = "game_id") |> distinct(season, week)
+missing_box_weeks <- anti_join(completed_weeks, box_weeks, by = c("season", "week"))
+if (nrow(missing_box_weeks)) {
+  week_labels <- with(missing_box_weeks, paste0(season, " week ", week))
+  stop("No box scores for completed weeks: ", paste(week_labels, collapse = ", "), call. = FALSE)
+}
+
+n_dupes <- nrow(filter(count(box, game_id, athlete_id), n > 1))
+if (n_dupes) warning(glue("{n_dupes} duplicated player-game rows in box; keeping first"))
+box <- distinct(box, game_id, athlete_id, .keep_all = TRUE)
+
+ppa_pat <- "^(avg|total)_ppa"
+ppa_raw <- pull_weekly("ppa_players_games",
+                   \(year, week, season_type) cfbd_metrics_ppa_players_games(year = year, week = week),
+                   reg_grid)
+ppa <- if (!nrow(ppa_raw)) {
+  tibble(season = integer(), season_type = character(), week = integer(),
+         athlete_id = character(), team = character(), opponent = character())
+} else ppa_raw |>
+  rename(any_of(c(athlete_id = "id"))) |>
+  mutate(athlete_id = as.character(athlete_id)) |>
+  select(season, season_type, week, athlete_id, team, opponent, matches(ppa_pat, ignore.case = TRUE)) |>
+  rename_with(\(x) str_replace(str_to_lower(x), "^(avg|total)_ppa_", "ppa_\\1_"),
+              matches(ppa_pat, ignore.case = TRUE)) |>
+  distinct(season, season_type, week, athlete_id, team, opponent, .keep_all = TRUE)
+```
+
+```{r elo-polls}
+# Attach rankings and Elo available before each game.
+first_reg_week <- reg_grid |> group_by(season) |> summarise(first_week = min(week))
+
+elo_entering <- week_grid |>
+  left_join(first_reg_week, by = "season") |>
+  pmap(\(season, season_type, week, first_week) {
+    if (season_type == "postseason") {
+      key  <- glue("{season}_end_of_regular")
+      args <- list(year = season, season_type = "regular")
+    } else if (week <= first_week) {
+      key  <- glue("{season}_preseason")
+      args <- if (has_elo_preseason) list(year = season, preseason = TRUE)
+              else list(year = season - 1, season_type = "regular")   # fallback: prior final
+    } else {
+      key  <- glue("{season}_regular_thru_wk{week - 1}")
+      args <- list(year = season, week = week - 1, season_type = "regular")
+    }
+    do.call(fetch_cached, c(list("ratings_elo", key, season, cfbd_ratings_elo), args)) |>
+      select(any_of(c("team", "elo"))) |>
+      mutate(season = !!season, season_type = !!season_type, week = !!week)
+  }, .progress = "elo") |>
+  list_rbind() |>
+  rename(elo_entering = elo) |>
+  distinct(season, season_type, week, team, .keep_all = TRUE)
+
+rankings_raw <- map(SEASONS, \(y) fetch_cached("rankings", y, y, cfbd_rankings,
+                                               year = y, season_type = "regular")) |>
+  list_rbind()
+
+poll_map <- c("AP Top 25" = "ap", "Coaches Poll" = "coaches", "Playoff Committee Rankings" = "cfp")
+
+polls <- rankings_raw |>
+  mutate(poll_key = unname(poll_map[poll])) |>
+  filter(!is.na(poll_key)) |>
+  distinct(season, poll_week = week, team = school, poll_key, rank) |>
+  distinct(season, poll_week, team, poll_key, .keep_all = TRUE) |>
+  pivot_wider(names_from = poll_key, values_from = rank, names_glue = "{poll_key}_rank")
+
+rank_entering <- week_grid |>
+  left_join(polls |> group_by(season) |> summarise(final_poll_week = max(poll_week)), by = "season") |>
+  mutate(poll_week = if_else(season_type == "postseason", as.numeric(final_poll_week), as.numeric(week))) |>
+  select(season, season_type, week, poll_week) |>
+  inner_join(polls, by = c("season", "poll_week"), relationship = "many-to-many") |>
+  select(-poll_week)
+
+for (col in setdiff(c("ap_rank", "cfp_rank"), names(rank_entering))) {
+  rank_entering[[col]] <- rep(NA_integer_, nrow(rank_entering))
+}
+```
+
+```{r media}
+# Keep one kickoff time and set of TV outlets per game.
+media_raw <- map(SEASONS, \(y) fetch_cached("game_media", y, y, cfbd_game_media,
+                                            year = y, season_type = "both")) |>
+  list_rbind() |>
+  rename(any_of(c(is_start_time_tbd = "start_time_tbd")))
+if (!"is_start_time_tbd" %in% names(media_raw)) media_raw$is_start_time_tbd <- NA
+
+long_media <- all(c("media_type", "outlet") %in% names(media_raw))
+
+media <- media_raw |>
+  group_by(game_id) |>
+  summarise(
+    start_time        = first(start_time),
+    is_start_time_tbd = first(is_start_time_tbd),
+    tv = if (long_media) paste(sort(unique(na.omit(outlet[media_type == "tv"]))), collapse = " / ")
+         else            paste(sort(unique(na.omit(unlist(tv)))), collapse = " / "),
+    .groups = "drop"
+  ) |>
+  mutate(game_id = as.integer(game_id), tv = na_if(tv, ""))
+```
+
+```{r collect-rosters-and-teams}
+# Download player positions and team colors for the dashboard.
+roster_pos <- map(SEASONS, \(y) {
+  r <- fetch_cached("roster", y, y, cfbd_team_roster, year = y)
+  if (!nrow(r)) return(tibble(season = integer(), athlete_id = character(), position_roster = character()))
+  r |>
+    rename(any_of(c(athlete_id = "id"))) |>
+    transmute(season = y, athlete_id = as.character(athlete_id), position_roster = position)
+}) |> list_rbind()
+
+team_info <- fetch_cached("fbs_teams", CURRENT_SEASON, CURRENT_SEASON, cfbd_team_info,
+                          only_fbs = TRUE, year = CURRENT_SEASON)
+```
+
+## Collect odds and save inputs
+
+```{r odds-fetch}
+#| eval: !expr params$scrape_odds
+# Fetch Covers pages or reuse cached HTML.
+BASE_URL   <- "https://www.covers.com/sportsoddshistory/cfb-main/"
+USER_AGENT <- "heisman-model-research/1.0 (R httr2; personal research)"
+
+# nbsp, Unicode minus/dashes, and "** WINNER **" decoration
+clean_text <- function(x) {
+  x |> gsub(pattern = "\u00a0", replacement = " ") |>
+    gsub(pattern = "[\u2212\u2013\u2014]", replacement = "-") |>
+    gsub(pattern = "\\*", replacement = "") |>
+    str_squish()
+}
+
+parse_american <- function(x) {
+  s <- gsub(",", "", clean_text(x))
+  out  <- rep(NA_integer_, length(s))
+  even <- grepl("^(even|ev|pk)$", s, ignore.case = TRUE)
+  out[even] <- 100L
+  num <- grepl("^[+-]?[0-9]+$", s) & !even
+  out[num] <- suppressWarnings(as.integer(s[num]))
+  out
+}
+american_to_prob    <- function(x) ifelse(x > 0, 100 / (x + 100), -x / (-x + 100))
+american_to_decimal <- function(x) ifelse(x > 0, 1 + x / 100, 1 + 100 / (-x))
+
+slugify <- function(x) {
+  x <- tolower(clean_text(x)) |> gsub(pattern = "[.'\u2019]", replacement = "") |>
+    gsub(pattern = "\\b(jr|sr|ii|iii|iv)\\b", replacement = "")
+  gsub(" ", "-", str_squish(gsub("[^a-z ]", " ", x)))
+}
+
+strip_group_suffix <- function(x) {
+  str_squish(gsub(",?\\s*(as of|prior to)\\b.*$", "", x, ignore.case = TRUE))
+}
+
+fetch_year_html <- function(year) {
+  path <- file.path(CACHE_DIR, sprintf("covers_heisman_%d.html", year))
+  if (file.exists(path) && !params$refresh_odds) return(read_html(path))
+
+  resp <- tryCatch(
+    request(paste0(BASE_URL, "?y=", year, "&sa=cfb&a=heis")) |>
+      req_user_agent(USER_AGENT) |>
+      req_timeout(30) |>
+      req_retry(max_tries = 4, backoff = \(i) min(2^i, 30)) |>
+      req_perform(),
+    error = identity)
+  Sys.sleep(SLEEP_WEB)
+  if (inherits(resp, "error")) {
+    warning(sprintf("%d: request failed (%s)", year, conditionMessage(resp)), call. = FALSE)
+    return(NULL)
+  }
+  html_txt <- resp_body_string(resp)
+  writeLines(html_txt, path, useBytes = TRUE)
+  read_html(html_txt)
+}
+```
+
+```{r odds-parse}
+#| eval: !expr params$scrape_odds
+# Expand merged headers to match each price with its weekly odds board.
+# HTML <table> -> character matrix, honoring rowspan/colspan.
+expand_table <- function(tbl, max_cols = 400L) {
+  rows <- xml_find_all(tbl, ".//tr")
+  n_r  <- length(rows)
+  if (!n_r) return(NULL)
+  M      <- matrix(NA_character_, n_r, max_cols)
+  filled <- matrix(FALSE, n_r, max_cols)
+  span <- \(node, a) { v <- suppressWarnings(as.integer(xml_attr(node, a))); if (is.na(v) || v < 1) 1L else v }
+
+  for (i in seq_len(n_r)) {
+    j <- 1L
+    for (cell in xml_find_all(rows[[i]], "./td|./th")) {
+      while (j <= max_cols && filled[i, j]) j <- j + 1L
+      if (j > max_cols) break
+      cs <- span(cell, "colspan"); rs <- span(cell, "rowspan")
+      rr <- i:min(n_r, i + rs - 1L); cc <- j:min(max_cols, j + cs - 1L)
+      M[rr, cc] <- clean_text(xml_text(cell)); filled[rr, cc] <- TRUE
+      j <- j + cs
+    }
+  }
+  used <- which(apply(filled, 2, any))
+  if (!length(used)) NULL else M[, seq_len(max(used)), drop = FALSE]
+}
+
+# Body row = non-empty first cell + an odds-looking cell or result marker.
+looks_like_body_row <- function(vals) {
+  if (is.na(vals[1]) || !nzchar(vals[1])) return(FALSE)
+  rest <- vals[-1][!is.na(vals[-1])]
+  any(!is.na(parse_american(rest))) || any(grepl("winner|finalist", rest, ignore.case = TRUE))
+}
+
+parse_odds_table <- function(tbl, year, url) {
+  M <- expand_table(tbl)
+  if (is.null(M)) return(NULL)
+  M[is.na(M)] <- ""
+
+  body_flag <- apply(M, 1, looks_like_body_row)
+  if (!any(body_flag) || which(body_flag)[1] < 2) return(NULL)
+  first_body <- which(body_flag)[1]
+  head_M <- M[seq_len(first_body - 1), , drop = FALSE]
+  body_M <- M[first_body:nrow(M), , drop = FALSE]
+  n_col  <- ncol(M)
+
+  top <- head_M[1, ]; bottom <- head_M[nrow(head_M), ]
+  combined <- vapply(seq_len(n_col), \(j) paste(unique(head_M[, j][nzchar(head_M[, j])]),
+                                                collapse = " | "), character(1))
+  if (!any(grepl("player", combined, ignore.case = TRUE))) return(NULL)
+
+  player_col <- which(grepl("player", combined, ignore.case = TRUE))[1]
+  result_col <- tail(which(grepl("^result", combined, ignore.case = TRUE)), 1)
+  if (!length(result_col)) result_col <- NA_integer_
+  odds_cols <- setdiff(seq_len(n_col), c(player_col, result_col))
+  odds_cols <- odds_cols[nzchar(combined[odds_cols])]
+  if (!length(odds_cols)) return(NULL)
+
+  label <- ifelse(nzchar(bottom), bottom, top)
+  phase <- if (nrow(head_M) > 1) strip_group_suffix(top) else rep(NA_character_, n_col)
+  phase[phase == label] <- NA_character_   # rowspan'd header cells aren't phases
+
+  keep <- nzchar(body_M[, player_col]) &
+    !grepl("^(player|total|notes?)$", body_M[, player_col], ignore.case = TRUE)
+  body_M <- body_M[keep, , drop = FALSE]
+  if (!nrow(body_M)) return(NULL)
+
+  player_raw <- body_M[, player_col]
+  team_v   <- str_squish(str_match(player_raw, "\\(([^)]+)\\)\\s*$")[, 2])
+  player_v <- str_squish(gsub("\\([^)]*\\)\\s*$", "", player_raw))
+  result_v <- if (!is.na(result_col)) clean_text(body_M[, result_col]) else NA_character_
+  n_row <- nrow(body_M); n_odds <- length(odds_cols)
+
+  long <- tibble(
+    year, player = rep(player_v, n_odds), player_slug = slugify(player),
+    team = rep(team_v, n_odds),
+    phase = rep(phase[odds_cols], each = n_row),
+    snapshot = rep(label[odds_cols], each = n_row),
+    snapshot_order = rep(seq_along(odds_cols), each = n_row),
+    odds_raw = clean_text(as.vector(body_M[, odds_cols, drop = FALSE])),
+    result = rep(result_v, length.out = n_row * n_odds)
+  ) |>
+    filter(nzchar(odds_raw)) |>   # blank = not priced that week
+    mutate(
+      odds_american = parse_american(odds_raw),
+      implied_prob  = american_to_prob(odds_american),
+      odds_decimal  = american_to_decimal(odds_american),
+      week          = suppressWarnings(as.integer(
+                        str_match(snapshot, "(?i)^(?:wk|week)\\.?\\s*(\\d+)")[, 2])),
+      is_winner     = grepl("winner", result, ignore.case = TRUE),
+      source_url    = url
+    )
+  long
+}
+
+parse_year <- function(year) {
+  page <- fetch_year_html(year)
+  if (is.null(page)) return(NULL)
+  url <- paste0(BASE_URL, "?y=", year, "&sa=cfb&a=heis")
+  parsed <- compact(map(html_elements(page, "table"), \(t) tryCatch(
+    parse_odds_table(t, year, url),
+    error = \(e) { warning(sprintf("%d: %s", year, conditionMessage(e)), call. = FALSE); NULL })))
+  if (!length(parsed)) { warning(sprintf("%d: no odds table found", year), call. = FALSE); return(NULL) }
+  distinct(bind_rows(parsed))
+}
+```
+
+```{r odds-load}
+# Load or scrape the long odds table and report seasons with usable prices.
+odds_path <- path_expand(params$odds_file)
+
+if (params$scrape_odds) {
+  odds_results <- compact(map(ODDS_YEARS, parse_year))
+  odds_long <- bind_rows(odds_results)
+  if (nrow(odds_long)) {
+    odds_long <- odds_long |> arrange(year, snapshot_order, desc(implied_prob))
+  }
+  missing_odds_years <- setdiff(ODDS_YEARS, odds_long$year[!is.na(odds_long$odds_american)])
+  if (length(missing_odds_years)) {
+    stop("No parsed prices for: ", paste(missing_odds_years, collapse = ", "),
+         ". Use the existing CSV or adjust odds_years.", call. = FALSE)
+  }
+  dir_create(path_dir(odds_path))
+  write_csv(odds_long, odds_path, na = "")
+} else {
+  odds_long <- read_csv(odds_path, show_col_types = FALSE)
+}
+
+stopifnot(all(c("year", "player", "phase", "snapshot", "snapshot_order", "week",
+                "odds_american", "implied_prob") %in% names(odds_long)))
+odds_long <- odds_long |>
+  mutate(across(c(year, week, snapshot_order), as.integer),
+         across(c(odds_american, implied_prob), as.numeric)) |>
+  filter(is.finite(implied_prob), implied_prob > 0, !is.na(odds_american))
+if (!nrow(odds_long)) stop("No usable odds in ", odds_path)
+odds_long |> count(year, name = "prices") |> knitr::kable()
+```
+
+```{r collect-voting}
+# Read the voting workbook and check its required fields.
+if (!file_exists(path_expand(params$voting_file))) {
+  stop("Voting workbook missing: ", params$voting_file, call. = FALSE)
+}
+voting_raw <- read_excel(path_expand(params$voting_file))
+stopifnot(all(c("Year", "Player", "School", "Rk", "Tot") %in% names(voting_raw)))
+```
+
+```{r save-collection}
+# Write a single handoff file after every source has loaded successfully.
+collected <- list(
+  seasons = SEASONS, box_cols = box_cols, box = box, team_games = team_games,
+  completed_regular_games = completed_regular_games,
+  ppa = ppa, ppa_raw = ppa_raw, elo_entering = elo_entering,
+  rank_entering = rank_entering, media = media, roster_pos = roster_pos,
+  team_info = team_info, odds_long = odds_long, voting_raw = voting_raw
+)
+file <- path(OUT_DIR, "heisman_collection.rds")
+staged <- tempfile("heisman-collection-", tmpdir = OUT_DIR)
+tryCatch({
+  saveRDS(collected, staged)
+  file_move(staged, file)
+}, finally = unlink(staged))
+```
